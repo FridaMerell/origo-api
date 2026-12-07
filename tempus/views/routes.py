@@ -1,5 +1,6 @@
 """Route planning views."""
 
+import logging
 from datetime import date, timedelta
 from http.client import HTTPResponse
 from re import split
@@ -23,6 +24,7 @@ from tempus.serializers import (
 from tempus.models import Phenogram, Route, RouteStop, RouteSuggestionRun, Species
 from tempus.services import artdatabanken, route_planner
 
+logger = logging.getLogger(__name__)
 
 def _is_true(value):
     """Truthiness for a query-string flag (``?sync=true``, ``?refresh=1``)."""
@@ -100,18 +102,25 @@ class RouteViewSet(viewsets.ModelViewSet):
         ):
             return Response(RouteSuggestionRunSerializer(run).data)
 
-        run, _ = RouteSuggestionRun.objects.update_or_create(
-            route=route,
-            defaults={
-                "params": wanted,
-                "status": RouteSuggestionRun.PENDING,
-                "result": [],
-                "error": "",
-                "started_at": None,
-                "finished_at": None,
-            },
-        )
-        tasks.compute_route_suggestions.enqueue(str(route.pk))
+        try:
+            run, _ = RouteSuggestionRun.objects.update_or_create(
+                route=route,
+                defaults={
+                    "params": wanted,
+                    "status": RouteSuggestionRun.PENDING,
+                    "result": [],
+                    "error": "",
+                    "started_at": None,
+                    "finished_at": None,
+                },
+            )
+            tasks.compute_route_suggestions.enqueue(str(route.pk))
+        except Exception as exc:
+            logger.exception("Could not start rest-stop suggestions for route %s", route.pk)
+            return Response(
+                {"detail": f"Kunde inte starta sökningen: {type(exc).__name__}: {exc}"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         return Response(
             RouteSuggestionRunSerializer(run).data, status=status.HTTP_202_ACCEPTED
         )

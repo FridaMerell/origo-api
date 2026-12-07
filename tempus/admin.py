@@ -85,6 +85,15 @@ class ObservationAdmin(admin.ModelAdmin):
         super().save_related(request, form, formsets, change)
         link_observation_to_checklists(form.instance)
 
+
+@admin.register(tempus.models.Recording, site=site)
+class RecordingAdmin(admin.ModelAdmin):
+    list_display = ("id", "user", "species", "observation", "created_at")
+    list_filter = ("created_at",)
+    raw_id_fields = ("species", "observation")
+    readonly_fields = ("id", "created_at")
+
+
 @admin.register(tempus.models.Locale, site=site)
 class LocaleAdmin(admin.ModelAdmin):
     list_display=('id','name')

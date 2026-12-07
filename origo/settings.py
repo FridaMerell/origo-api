@@ -415,6 +415,14 @@ if DEBUG:
         for scheme in ("http", "https")
         for port in FRONTEND_DEV_PORTS
     ]
+    # The same frontends on <sub>.localhost (the desktop browser pane opens them
+    # there); without these every POST from such a page fails the CSRF check.
+    DEFAULT_FRONTEND_ORIGINS += [
+        f"{scheme}://{sub}.localhost:{port}"
+        for sub in FRONTEND_SUBDOMAINS
+        for scheme in ("http", "https")
+        for port in FRONTEND_DEV_PORTS
+    ]
 
 CORS_ALLOWED_ORIGINS = (
     _explicit_origins("CORS_ALLOWED_ORIGINS") or DEFAULT_FRONTEND_ORIGINS

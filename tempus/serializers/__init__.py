@@ -13,6 +13,7 @@ from .checklists import (
     PublicObservationSerializer,
 )
 from .geography import GeoAreaSerializer
+from .recordings import RecordingSerializer
 from .reference import PhenophaseSerializer, SourceSerializer
 from .routes import (
     RouteSerializer,
@@ -59,6 +60,7 @@ __all__ = [
     "PhenogramSerializer",
     "PhenophaseSerializer",
     "PublicObservationSerializer",
+    "RecordingSerializer",
     "RegisterSpeciesBatchSerializer",
     "RegisterSpeciesSerializer",
     "RouteSerializer",

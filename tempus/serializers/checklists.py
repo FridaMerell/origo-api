@@ -365,6 +365,9 @@ class ObservationSerializer(serializers.ModelSerializer):
         instance = super().update(instance, validated_data)
         if items is not None:
             instance.checklist_items.set(items)
+        if "species" in validated_data:
+            # A corrected identification applies to the recordings of this observation too.
+            instance.recordings.exclude(species=instance.species).update(species=instance.species)
         link_observation_to_checklists(instance)
         return instance
 

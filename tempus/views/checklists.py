@@ -339,6 +339,16 @@ class ObservationCategoryActions:
         return response
 
 
+def save_new_observation(serializer, *, user):
+    """Save a validated new observation; without a sent locale it is derived from the location."""
+    if "locale" in serializer.validated_data:
+        return serializer.save(user=user)
+    observed_in = checklists.locale_containing(
+        serializer.validated_data.get("location", {}), user=user
+    )
+    return serializer.save(user=user, locale=observed_in)
+
+
 class ObservationViewSet(ObservationCategoryActions, viewsets.ModelViewSet):
     serializer_class = ObservationSerializer
     pagination_class = StandardPagination
@@ -379,13 +389,7 @@ class ObservationViewSet(ObservationCategoryActions, viewsets.ModelViewSet):
         return Response(serializer.data)
 
     def perform_create(self, serializer):
-        if "locale" in serializer.validated_data:
-            serializer.save(user=self.request.user)
-            return
-        observed_in = checklists.locale_containing(
-            serializer.validated_data.get("location", {}), user=self.request.user
-        )
-        serializer.save(user=self.request.user, locale=observed_in)
+        save_new_observation(serializer, user=self.request.user)
 
     @action(detail=False, methods=["get"], url_path="year-summary")
     def year_summary(self, request):

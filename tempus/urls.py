@@ -8,6 +8,7 @@ from tempus.views.checklists import (
     ObservationViewSet,
     PublicObservationViewSet,
 )
+from tempus.views.recordings import RecordingViewSet
 from tempus.views.reference import (
     AdministrativeBoundaryViewSet,
     CountryOverviewView,
@@ -53,6 +54,7 @@ router.register(
     "all-observations", PublicObservationViewSet, basename="all-observation"
 )
 router.register("locales", LocaleViewSet, basename='locale')
+router.register("recordings", RecordingViewSet, basename="recording")
 
 urlpatterns = [
     path('country-overview/', CountryOverviewView.as_view(), name='country-overview'),

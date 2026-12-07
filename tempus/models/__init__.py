@@ -9,6 +9,7 @@ from .checklists import Checklist, ChecklistItem, Observation
 from .geography import GeoArea, Locale
 from .land_cover import LandCoverFetch
 from .phenology import Phenogram, PhenogramGeneration
+from .recordings import Recording
 from .reference import Phenophase, Source
 from .routes import Route, RouteStop, RouteSuggestionRun
 from .species import (
@@ -32,6 +33,7 @@ __all__ = [
     "Phenogram",
     "PhenogramGeneration",
     "Phenophase",
+    "Recording",
     "Route",
     "RouteStop",
     "RouteSuggestionRun",
