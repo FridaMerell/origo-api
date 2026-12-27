@@ -8,6 +8,8 @@ from accounts.tasks import purge_dead_web_push_subscriptions
 from apsis.tasks import next_newsletter_run, send_weekly_apsis_newsletter
 from caelus.tasks import next_alert_run, notify_upcoming_sky_events
 from flux.tasks import notify_flux_task_deadlines
+from sigishund.daily import next_daily_run
+from sigishund.tasks import send_daily_photo
 from tempus.tasks import (
     next_first_observation_run,
     notify_first_observation_of_year,
@@ -49,5 +51,6 @@ class Command(BaseCommand):
             run_after=next_newsletter_run(),
         )
         self._ensure(notify_upcoming_sky_events, run_after=next_alert_run())
+        self._ensure(send_daily_photo, run_after=next_daily_run())
         self._ensure(purge_dead_web_push_subscriptions)
         self._ensure(purge_birdnet_detections)

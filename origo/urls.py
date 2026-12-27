@@ -28,6 +28,7 @@ urlpatterns = [
     path('api/apsis/', include('apsis.urls')),
     path('api/tempus/', include('tempus.urls')),
     path('api/caelus/', include('caelus.urls')),
+    path('api/sigishund/', include('sigishund.urls')),
     path('api/birdnet/detections', BirdnetDetectionIngestView.as_view(), name='birdnet-detections'),
     path('api/birdnet/detections/stream', BirdnetDetectionStreamView.as_view(), name='birdnet-detection-stream'),
 ]

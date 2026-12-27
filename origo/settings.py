@@ -124,6 +124,7 @@ INSTALLED_APPS = [
     "apsis",
     "tempus",
     "caelus",
+    "sigishund",
 ]
 
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")

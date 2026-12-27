@@ -17,7 +17,7 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 # Notification.domain is also the frontend subdomain for that product area.
-_DOMAIN_LABELS = {"verso": "Verso", "flux": "Flux", "tempus": "Tempus", "apsis": "Apsis", "caelus": "Caelus"}
+_DOMAIN_LABELS = {"verso": "Verso", "flux": "Flux", "tempus": "Tempus", "apsis": "Apsis", "caelus": "Caelus", "sigishund": "Sigishund"}
 
 PUSH_TTL = 86_400
 
