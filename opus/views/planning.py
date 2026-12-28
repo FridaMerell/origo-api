@@ -441,6 +441,21 @@ class TextUnitViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Only the work owner can delete text units.")
         with transaction.atomic():
             release_unit(instance)
+            if instance.kind == TextUnit.Kind.PARAGRAPH and instance.starts_paragraph:
+                # The rest of its paragraph must not run on into the paragraph before it.
+                following = (
+                    TextUnit.objects.filter(
+                        version_id=instance.version_id,
+                        parent_id=instance.parent_id,
+                        kind=TextUnit.Kind.PARAGRAPH,
+                        position__gt=instance.position,
+                    )
+                    .order_by("position", "id")
+                    .first()
+                )
+                if following is not None and not following.starts_paragraph:
+                    following.starts_paragraph = True
+                    following.save(update_fields=["starts_paragraph", "updated_at"])
             instance.delete()
 
     @action(detail=True, methods=["post"], url_path="merge-next")
@@ -524,6 +539,11 @@ class TextUnitViewSet(viewsets.ModelViewSet):
                 kind=TextUnit.Kind.PARAGRAPH,
                 position=unit.position + 1,
                 content=tail,
+                # In running prose both halves stay in the same paragraph; where every unit is its
+                # own paragraph (verse, older imports) the new one is too.
+                starts_paragraph=not TextUnit.objects.filter(
+                    version_id=unit.version_id, starts_paragraph=False
+                ).exists(),
             )
             unit.content = head
             unit.save(update_fields=["content", "updated_at"])

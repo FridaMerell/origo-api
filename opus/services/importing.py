@@ -47,6 +47,8 @@ class ExtractedChapter:
 
     label: str
     paragraphs: list[str]
+    # Indexes in ``paragraphs`` of sentences that continue the document's own paragraph.
+    continuations: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -283,10 +285,15 @@ def titled_chapters(extracted, label=""):
 
     if any(chapter.label for chapter in extracted.chapters):
         return extracted.chapters
+    paragraphs, continuations = [], set()
+    for chapter in extracted.chapters:
+        continuations.update(len(paragraphs) + index for index in chapter.continuations)
+        paragraphs.extend(chapter.paragraphs)
     return [
         ExtractedChapter(
             label=label.strip() or Path(extracted.filename).stem,
-            paragraphs=[paragraph for chapter in extracted.chapters for paragraph in chapter.paragraphs],
+            paragraphs=paragraphs,
+            continuations=frozenset(continuations),
         )
     ]
 
@@ -320,7 +327,7 @@ def _create_chapters(edition, chapters, *, chapter_start=0, paragraph_start=0):
     paragraphs = []
     paragraph_position = paragraph_start
     for chapter, chapter_unit in zip(chapters, chapter_units):
-        for paragraph in chapter.paragraphs:
+        for index, paragraph in enumerate(chapter.paragraphs):
             paragraph_position += 1
             paragraphs.append(
                 TextUnit(
@@ -329,6 +336,7 @@ def _create_chapters(edition, chapters, *, chapter_start=0, paragraph_start=0):
                     kind=TextUnit.Kind.PARAGRAPH,
                     position=paragraph_position,
                     content=paragraph,
+                    starts_paragraph=index not in chapter.continuations,
                 )
             )
     TextUnit.objects.bulk_create(paragraphs)
@@ -669,6 +677,7 @@ def _split_chapters(text, *, segmentation=SEGMENT_SENTENCES):
     chapters = []
     label = ""
     paragraphs = []
+    continuations = set()
     buffer = []
 
     def flush_paragraph():
@@ -677,13 +686,19 @@ def _split_chapters(text, *, segmentation=SEGMENT_SENTENCES):
             # A multi-line block without a single sentence mark is verse even in prose mode
             # (e.g. an unpunctuated medieval text): joined, it would become one giant "sentence".
             keep_lines = lines_mode or (len(buffer) > 1 and not _SENTENCE_MARK.search(" ".join(buffer)))
-            paragraphs.extend(buffer if keep_lines else _split_sentences(" ".join(buffer)))
+            units = buffer if keep_lines else _split_sentences(" ".join(buffer))
+            if not keep_lines:
+                # Every sentence after the first belongs to the same paragraph of the document.
+                continuations.update(range(len(paragraphs) + 1, len(paragraphs) + len(units)))
+            paragraphs.extend(units)
             buffer.clear()
 
     def finish_chapter():
         flush_paragraph()
         if paragraphs:
-            chapters.append(ExtractedChapter(label=label, paragraphs=paragraphs.copy()))
+            chapters.append(
+                ExtractedChapter(label=label, paragraphs=paragraphs.copy(), continuations=frozenset(continuations))
+            )
 
     for raw_line in normalized.split("\n"):
         line = " ".join(raw_line.split())
@@ -700,6 +715,7 @@ def _split_chapters(text, *, segmentation=SEGMENT_SENTENCES):
             finish_chapter()
             label = heading
             paragraphs = []
+            continuations = set()
         else:
             buffer.append(line)
     finish_chapter()

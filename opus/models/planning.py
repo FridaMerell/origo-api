@@ -102,6 +102,8 @@ class TextUnit(models.Model):
     position = models.PositiveIntegerField()
     content = models.TextField()
     label = models.CharField(max_length=255, blank=True)
+    # False for a sentence that continues the paragraph of the unit before it (see the import).
+    starts_paragraph = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

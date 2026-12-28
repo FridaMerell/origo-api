@@ -71,6 +71,7 @@ def reading_unit_payload(unit):
         "position": unit.position,
         "label": unit.label,
         "content": unit.content,
+        "starts_paragraph": unit.starts_paragraph,
         "chapter": (
             {
                 "id": unit.parent_id,
