@@ -1,5 +1,7 @@
-Ny notifikation från {{ app_name }}
+{% autoescape off %}{{ heading|default:"" }}{% if not heading %}Ny notifikation från {{ app_name }}{% endif %}
 
 Hej {{ recipient_name }},
 
-{{ notification_message }}
+{{ notification_message }}{% if notification_url %}
+
+{{ notification_url }}{% endif %}{% endautoescape %}

@@ -6,7 +6,7 @@ from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
-from accounts.serializers import SetPasswordSerializer, UserSerializer
+from accounts.serializers import SelfSerializer, SetPasswordSerializer, UserSerializer
 from origo.pagination import StandardPagination
 
 User = get_user_model()
@@ -26,7 +26,7 @@ class UserViewSet(viewsets.ReadOnlyModelViewSet):
         ).distinct()
 
 class SelfViewSet(viewsets.ModelViewSet):
-    serializer_class = UserSerializer
+    serializer_class = SelfSerializer
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):

@@ -6,7 +6,10 @@ from .identity import User
 
 
 class Notification(models.Model):
+    # From Origo itself rather than one app: shown in every app.
+    ORIGO = "origo"
     DOMAIN_CHOICES = [
+        (ORIGO, "Origo"),
         ("verso", "Verso"),
         ("flux", "Flux"),
         ("tempus", "Tempus"),
@@ -18,6 +21,8 @@ class Notification(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="notifications")
     domain = models.CharField(max_length=20, choices=DOMAIN_CHOICES)
     message = models.TextField()
+    # Where the notification leads; blank opens the app it belongs to.
+    url = models.URLField(max_length=500, blank=True)
     is_read = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     sent_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="sent_notifications")

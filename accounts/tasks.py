@@ -5,12 +5,18 @@ from datetime import timedelta
 
 import requests
 from django.conf import settings
+from django.core.cache import cache
+from django.db import transaction
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django_tasks import task
 
-from accounts.models import Notification
-from accounts.push import build_notification_payload, send_payload_to_user
+from accounts.models import Notification, User
+from accounts.push import (
+    build_notification_payload,
+    send_payload_to_user,
+    send_payload_to_user_devices,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -50,6 +56,7 @@ def _email_content(notification, template_key, context):
     context = {
         "app_name": notification.get_domain_display(),
         "notification_message": notification.message,
+        "notification_url": notification.url,
         "recipient_name": notification.user.get_short_name() or notification.user.username,
         **(context or {}),
     }
@@ -71,6 +78,12 @@ def _email_content(notification, template_key, context):
     elif template_key == "apsis_weekly":
         subject = "Här är veckans absid"
         preheader = notification.message.splitlines()[0]
+        template_key = "generic"
+    elif template_key == "announcement":
+        subject, _, text = notification.message.partition("\n")
+        text = text.strip()
+        preheader = text.splitlines()[0] if text else subject
+        context.update(heading=subject, notification_message=text)
         template_key = "generic"
     else:
         template_key = "generic"
@@ -95,10 +108,12 @@ def send_notification_email_now(notification_pk, template_key="generic", context
     if not notification.user.email:
         return {"sent": False, "reason": "recipient_has_no_email"}
     # Push only reaches the app the notification belongs to, so a subscription
-    # in another app does not stand in for the email.
-    if notification.user.push_subscriptions.filter(
-        is_active=True, tenant=notification.domain
-    ).exists():
+    # in another app does not stand in for the email. Origo's own notifications
+    # are pushed whichever app the subscription is in.
+    subscriptions = notification.user.push_subscriptions.filter(is_active=True)
+    if notification.domain != Notification.ORIGO:
+        subscriptions = subscriptions.filter(tenant=notification.domain)
+    if subscriptions.exists():
         return {"sent": False, "reason": "active_push_subscription"}
     subject, text, html = _email_content(notification, template_key, context)
     result = _send_resend_email(
@@ -133,10 +148,69 @@ def send_web_push_for_notification(notification_pk):
     if notification is None:
         return {"sent": 0, "reason": "notification_not_found"}
     payload = build_notification_payload(notification)
-    sent, dead = send_payload_to_user(
-        notification.user, payload, tenant=notification.domain
-    )
+    if notification.domain == Notification.ORIGO:
+        sent, dead = send_payload_to_user_devices(notification.user, payload)
+    else:
+        sent, dead = send_payload_to_user(
+            notification.user, payload, tenant=notification.domain
+        )
     return {"sent": sent, "dead": dead}
+
+
+@task()
+def send_announcement(
+    *, domain, title, text, url, send_email, sent_by_pk, recipient_pk=None
+):
+    """Notify every active user of an announcement written in the admin.
+
+    With ``recipient_pk``, only that user (the admin's test to themselves). The
+    notifications are created in one transaction, and pushes and emails are
+    queued only once it commits, so a failure leaves nothing half sent.
+    """
+    users = User.objects.filter(is_active=True)
+    if recipient_pk is not None:
+        users = users.filter(pk=recipient_pk)
+
+    created = 0
+    with transaction.atomic():
+        for user in users:
+            # One at a time: the post_save signal sends each one as a web push.
+            notification = Notification.objects.create(
+                user=user,
+                domain=domain,
+                message=f"{title}\n\n{text}",
+                url=url,
+                sent_by_id=sent_by_pk,
+            )
+            created += 1
+            if send_email:
+                transaction.on_commit(
+                    lambda pk=notification.pk: send_notification_email.enqueue(
+                        pk, "announcement"
+                    )
+                )
+    logger.info("send_announcement: created %d notification(s)", created)
+    return {"created": created}
+
+
+# How long a sent announcement's key is remembered, to stop it going out twice.
+ANNOUNCEMENT_KEY_TIMEOUT = 86_400
+
+
+def queue_announcement(key, **announcement):
+    """Queue an announcement to every active user, once per ``key``.
+
+    Returns false when the key has already been sent, as after a double click.
+    """
+    cache_key = f"announcement-{key}"
+    if not cache.add(cache_key, True, ANNOUNCEMENT_KEY_TIMEOUT):
+        return False
+    try:
+        send_announcement.enqueue(**announcement)
+    except Exception:
+        cache.delete(cache_key)
+        raise
+    return True
 
 
 WEB_PUSH_DEAD_RETENTION = timedelta(days=30)

@@ -34,10 +34,11 @@ class NotificationViewSet(mixins.ListModelMixin,
 
     def _own(self, request):
         """The user's notifications, only those of one app when ``?domain=`` is
-        given, so each app shows its own and not the others'."""
+        given, so each app shows its own and not the others'. Origo's own
+        notifications belong to every app."""
         qs = Notification.objects.filter(user=request.user)
         domain = request.query_params.get('domain')
-        return qs.filter(domain=domain) if domain else qs
+        return qs.filter(domain__in=[domain, Notification.ORIGO]) if domain else qs
 
     @action(detail=False, methods=['get'])
     def summary(self, request):

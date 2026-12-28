@@ -1,0 +1,35 @@
+{% extends "admin/base_site.html" %}
+{% load static %}
+
+{% block extrastyle %}
+{{ block.super }}
+<link rel="stylesheet" href="{% static 'admin/css/forms.css' %}">
+{% endblock %}
+
+{% block breadcrumbs %}
+<ol class="breadcrumbs">
+<li><a href="{% url 'admin:index' %}">Administration</a></li>
+<li><a href="{% url 'admin:accounts_notification_changelist' %}">Notifications</a></li>
+<li aria-current="page">{{ title }}</li>
+</ol>
+{% endblock %}
+
+{% block content %}
+<p>Skickas till {{ recipient_count }} aktiv{{ recipient_count|pluralize:",a" }} användare. Ett utskick kan inte ångras.</p>
+<form method="post">
+  {% csrf_token %}
+  {% for field in form %}{{ field.as_hidden }}{% endfor %}
+  <input type="hidden" name="key" value="{{ key }}">
+  <fieldset class="module aligned">
+    <div class="form-row"><div class="flex-container"><label>Avsändare:</label><div class="readonly">{{ sender }}</div></div></div>
+    <div class="form-row"><div class="flex-container"><label>Rubrik:</label><div class="readonly">{{ form.cleaned_data.title }}</div></div></div>
+    <div class="form-row"><div class="flex-container"><label>Text:</label><div class="readonly">{{ form.cleaned_data.text|linebreaksbr }}</div></div></div>
+    <div class="form-row"><div class="flex-container"><label>Länk:</label><div class="readonly">{% if form.cleaned_data.url %}<a href="{{ form.cleaned_data.url }}" target="_blank" rel="noopener">{{ form.cleaned_data.url }}</a>{% else %}Ingen{% endif %}</div></div></div>
+    <div class="form-row"><div class="flex-container"><label>Mejl:</label><div class="readonly">{% if form.cleaned_data.send_email %}Ja, till dem som inte har push{% else %}Nej{% endif %}</div></div></div>
+  </fieldset>
+  <div class="submit-row">
+    <input type="submit" name="_send" value="Skicka till alla" class="default">
+    <input type="submit" name="_edit" value="Ändra">
+  </div>
+</form>
+{% endblock %}

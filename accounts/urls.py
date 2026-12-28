@@ -4,6 +4,8 @@ from rest_framework.routers import DefaultRouter
 
 from accounts.views import (
     ActivityView,
+    AnnouncementTestView,
+    AnnouncementView,
     CSRFTokenView,
     InvitationViewSet,
     LoginView,
@@ -31,6 +33,8 @@ urlpatterns = [
     path('token/', obtain_auth_token, name='token'),
     path('me/', MeView.as_view(), name='me'),
     path('activity/', ActivityView.as_view(), name='activity'),
+    path('announcements/', AnnouncementView.as_view(), name='announcements'),
+    path('announcements/test/', AnnouncementTestView.as_view(), name='announcements-test'),
     path(
         'push-subscriptions/',
         WebPushSubscriptionView.as_view(),

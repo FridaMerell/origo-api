@@ -10,14 +10,16 @@ synchronously because it only hits the caller's own devices.
 
 import json
 import logging
+import re
 
 from django.conf import settings
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
-# Notification.domain is also the frontend subdomain for that product area.
-_DOMAIN_LABELS = {"verso": "Verso", "flux": "Flux", "tempus": "Tempus", "apsis": "Apsis", "caelus": "Caelus", "sigishund": "Sigishund"}
+# Notification.domain is also the frontend subdomain for that product area,
+# except Notification.ORIGO, which is the root domain and reaches every app.
+_DOMAIN_LABELS = {"origo": "Origo", "verso": "Verso", "flux": "Flux", "tempus": "Tempus", "apsis": "Apsis", "caelus": "Caelus", "sigishund": "Sigishund"}
 
 PUSH_TTL = 86_400
 
@@ -42,13 +44,19 @@ def build_notification_payload(notification):
         title = label
         body = notification.message.strip()
     tenant = notification.domain
+    if tenant == notification.ORIGO:
+        root_url = f"https://{settings.ROOT_DOMAIN}/"
+        icon = "/apple-icon.png"
+    else:
+        root_url = tenant_root_url(tenant)
+        icon = f"/{tenant}/icon.png"
     return {
         "title": title,
         "body": body,
-        "url": tenant_root_url(tenant),
+        "url": notification.url or root_url,
         "tag": f"notification-{notification.pk}",
         "notificationId": str(notification.pk),
-        "icon": f"/{tenant}/icon.png",
+        "icon": icon,
     }
 
 
@@ -124,3 +132,38 @@ def send_payload_to_user(user, payload, tenant=None):
         dead,
     )
     return sent, dead
+
+
+def _device_key(subscription):
+    """What tells one device from another: its browser string without version
+    numbers, which differ between apps last opened at different times."""
+    return re.sub(r"[\d._]+", "", subscription.user_agent) or subscription.pk
+
+
+def send_payload_to_user_devices(user, payload):
+    """Deliver ``payload`` once to each of ``user``'s devices, whichever apps
+    they have installed.
+
+    A device with several apps has one subscription per app. The most recently
+    working one is used, and the next is tried only if that delivery fails.
+    Returns ``(sent, dead)`` counts.
+    """
+    subscriptions = sorted(
+        user.push_subscriptions.filter(is_active=True),
+        key=lambda subscription: subscription.last_success_at or subscription.created_at,
+        reverse=True,
+    )
+    reached = set()
+    dead = 0
+    for subscription in subscriptions:
+        device = _device_key(subscription)
+        if device in reached:
+            continue
+        if _deliver(subscription, payload):
+            reached.add(device)
+        elif not subscription.is_active:
+            dead += 1
+    logger.info(
+        "web push to user %s: %d device(s) reached, %d dead", user.pk, len(reached), dead
+    )
+    return len(reached), dead

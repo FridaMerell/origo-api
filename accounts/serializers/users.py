@@ -20,3 +20,11 @@ class UserSerializer(serializers.ModelSerializer):
         if count is not None:
             return count
         return Notification.objects.filter(user=obj, is_read=False).count()
+
+
+class SelfSerializer(UserSerializer):
+    """The user's own account, which also says whether they are a superuser."""
+
+    class Meta(UserSerializer.Meta):
+        fields = [*UserSerializer.Meta.fields, "is_superuser"]
+        read_only_fields = ["is_superuser"]

@@ -1,5 +1,6 @@
 """Serializers organized by domain."""
 
+from .announcements import AnnouncementSendSerializer, AnnouncementSerializer
 from .authentication import LoginSerializer
 from .invitations import InvitationRedeemSerializer, InvitationSerializer
 from .notifications import NotificationSerializer
@@ -9,13 +10,16 @@ from .push import (
     WebPushSubscriptionSerializer,
     WebPushSubscriptionWriteSerializer,
 )
-from .users import UserSerializer
+from .users import SelfSerializer, UserSerializer
 
 __all__ = [
+    "AnnouncementSendSerializer",
+    "AnnouncementSerializer",
     "InvitationRedeemSerializer",
     "InvitationSerializer",
     "LoginSerializer",
     "NotificationSerializer",
+    "SelfSerializer",
     "SetPasswordSerializer",
     "UserSerializer",
     "WebPushEndpointSerializer",
