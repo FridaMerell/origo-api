@@ -1,11 +1,11 @@
 """Uppladdade filer från alla appar, lagrade på serverns volym under
 ORIGO_STORAGE_ROOT med samma nyckel som i R2 (``verso/…``, ``tempus/<user>/…``).
 
-Webbläsaren hämtar filerna direkt här; en fil som inte finns på volymen ger
-404. Vilka mappar och filtyper som får laddas upp avgörs i frontendens
-upload-route; här kontrolleras bara att nyckeln stannar inom volymen."""
+Webbläsaren hämtar och laddar upp filerna direkt här, utan omväg via
+frontenden; en fil som inte finns på volymen ger 404. Bara mapparna i
+UPLOAD_PREFIXES tar emot uppladdningar."""
 
-import mimetypes
+import logging
 import os
 import re
 from pathlib import Path
@@ -14,6 +14,7 @@ from django.conf import settings
 from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from rest_framework import permissions, status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
+from rest_framework.exceptions import NotFound
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -21,6 +22,10 @@ from rest_framework.views import APIView
 # Apsis inlägg och Sigishunds startsida är publika; deras filer kan läsas utan
 # inloggning (samma prefix som frontendens /api/files).
 PUBLIC_PREFIXES = ("apsis/", "sigishund/")
+# Mappar som laddas upp till volymen, en fil direkt i mappen: <mapp>/<namn>.
+UPLOAD_PREFIXES = ("sigishund/",)
+
+logger = logging.getLogger(__name__)
 
 _RANGE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _CHUNK = 64 * 1024
@@ -30,13 +35,49 @@ class _NotConfigured(Exception):
     pass
 
 
+
+# Bilder som tas emot: ändelse -> (Content-Type, kontroll av filens första bytes).
+# Filen måste vara det format ändelsen säger, annars sparas den inte.
+def _is_heif(head: bytes) -> bool:
+    return head[4:8] == b"ftyp" and head[8:12] in {b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis"}
+
+
+IMAGE_TYPES = {
+    ".jpg": ("image/jpeg", lambda head: head[:3] == b"\xff\xd8\xff"),
+    ".jpeg": ("image/jpeg", lambda head: head[:3] == b"\xff\xd8\xff"),
+    ".png": ("image/png", lambda head: head[:8] == b"\x89PNG\r\n\x1a\n"),
+    ".webp": ("image/webp", lambda head: head[:4] == b"RIFF" and head[8:12] == b"WEBP"),
+    ".gif": ("image/gif", lambda head: head[:6] in {b"GIF87a", b"GIF89a"}),
+    ".heic": ("image/heic", _is_heif),
+    ".heif": ("image/heif", _is_heif),
+}
+
+
+def _image_type(name: str, head: bytes) -> str | None:
+    """Bildens Content-Type när filens innehåll är det format ändelsen säger."""
+    kind = IMAGE_TYPES.get(Path(name).suffix.lower())
+    return kind[0] if kind and kind[1](head) else None
+
+
+def _valid_key(key: str) -> bool:
+    """En nyckel är snedstrecksseparerade namn: inga tomma segment, inga ``.``
+    eller ``..``, inga bakåtsnedstreck eller nollbytes. Prövas innan
+    behörigheten, som avgörs av nyckelns första segment."""
+    if "\\" in key or "\x00" in key:
+        return False
+    return all(part not in {"", ".", ".."} for part in key.split("/"))
+
+
 def _path_for(key: str) -> Path | None:
-    """Filens sökväg på volymen, eller None om nyckeln pekar utanför den."""
+    """Filens sökväg på volymen, eller None om nyckeln inte pekar på exakt den
+    filen inom volymen (till exempel via en symbolisk länk)."""
     if not settings.ORIGO_STORAGE_ROOT:
         raise _NotConfigured
+    if not _valid_key(key):
+        return None
     root = Path(settings.ORIGO_STORAGE_ROOT).resolve()
     path = (root / key).resolve()
-    if path == root or not path.is_relative_to(root):
+    if not path.is_relative_to(root) or path.relative_to(root).as_posix() != key:
         return None
     return path
 
@@ -83,6 +124,13 @@ class StoredFileView(APIView):
     authentication_classes = [SessionAuthentication, TokenAuthentication]
     parser_classes = [MultiPartParser]
 
+    def initial(self, request, *args, **kwargs):
+        # Före inloggning och behörighet: de avgörs av nyckelns första segment,
+        # och ett ``..`` får aldrig ta sig förbi dem.
+        if not _valid_key(kwargs["key"]):
+            raise NotFound("Filen finns inte.")
+        super().initial(request, *args, **kwargs)
+
     def get_permissions(self):
         if self.request.method == "GET" and self.kwargs["key"].startswith(PUBLIC_PREFIXES):
             return [permissions.AllowAny()]
@@ -105,8 +153,10 @@ class StoredFileView(APIView):
         except FileNotFoundError:
             return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
         except PermissionError:
+            # Sökvägen loggas på servern, aldrig i svaret.
+            logger.error("Django får inte läsa %s på filvolymen.", path)
             return Response(
-                {"detail": f"Django får inte läsa {path} på filvolymen."},
+                {"detail": "Filen kunde inte läsas från filvolymen."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         except IsADirectoryError:
@@ -120,28 +170,46 @@ class StoredFileView(APIView):
             response["Content-Range"] = f"bytes */{size}"
             return response
 
+        # Typen bestäms av den kontrollerade ändelsen, aldrig gissas; allt som
+        # inte är en känd bild laddas ner i stället för att visas.
+        known = IMAGE_TYPES.get(path.suffix.lower())
+        content_type = known[0] if known else "application/octet-stream"
         if byte_range is None:
-            response = FileResponse(handle)
+            response = FileResponse(handle, content_type=content_type)
         else:
             start, end = byte_range
             handle.seek(start)
             response = StreamingHttpResponse(
                 _read(handle, end - start + 1),
                 status=status.HTTP_206_PARTIAL_CONTENT,
-                content_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                content_type=content_type,
             )
             response["Content-Length"] = str(end - start + 1)
             response["Content-Range"] = f"bytes {start}-{end}/{size}"
+        response["Content-Disposition"] = "inline" if known else "attachment"
         response["Accept-Ranges"] = "bytes"
-        # Verso visar PDF:er i en iframe på frontendens sidor; bara de får rama in filen.
+        response["X-Content-Type-Options"] = "nosniff"
+        # Filen får aldrig köra något eller hämta något, och bara frontendens
+        # sidor får rama in den.
+        response["Content-Security-Policy"] = "default-src 'none'; frame-ancestors " + " ".join(settings.CORS_ALLOWED_ORIGINS)
         response.xframe_options_exempt = True
-        response["Content-Security-Policy"] = "frame-ancestors " + " ".join(settings.CORS_ALLOWED_ORIGINS)
         return response
 
     def put(self, request, key: str):
+        folder, _, name = key.rpartition("/")
+        if f"{folder}/" not in UPLOAD_PREFIXES or not name:
+            return Response({"detail": "Den mappen tar inte emot uppladdningar."}, status=status.HTTP_403_FORBIDDEN)
         upload = request.FILES.get("file")
         if upload is None:
             return Response({"detail": "Ingen fil skickades."}, status=status.HTTP_400_BAD_REQUEST)
+        upload.seek(0)
+        head = upload.read(32)
+        upload.seek(0)
+        if _image_type(name, head) is None:
+            return Response(
+                {"detail": "Bara bilder kan laddas upp (JPEG, PNG, WebP, GIF eller HEIC)."},
+                status=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            )
         path = _path_for(key)
         if path is None:
             return Response({"detail": "Ogiltig nyckel."}, status=status.HTTP_400_BAD_REQUEST)
