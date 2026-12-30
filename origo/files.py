@@ -1,20 +1,17 @@
 """Uppladdade filer från alla appar, lagrade på serverns volym under
 ORIGO_STORAGE_ROOT med samma nyckel som i R2 (``verso/…``, ``tempus/<user>/…``).
 
-Webbläsaren hämtar filerna direkt här. En fil som inte finns på volymen (den
-laddades upp till R2 innan volymen fanns, eller när volymen inte svarade)
-skickas vidare med en redirect till frontendens /api/files, som läser R2.
-Vilka mappar och filtyper som får laddas upp avgörs i frontendens
+Webbläsaren hämtar filerna direkt här; en fil som inte finns på volymen ger
+404. Vilka mappar och filtyper som får laddas upp avgörs i frontendens
 upload-route; här kontrolleras bara att nyckeln stannar inom volymen."""
 
 import mimetypes
 import os
 import re
 from pathlib import Path
-from urllib.parse import quote, urlsplit
 
 from django.conf import settings
-from django.http import FileResponse, HttpResponse, HttpResponseRedirect, StreamingHttpResponse
+from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from rest_framework import permissions, status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.parsers import MultiPartParser
@@ -72,19 +69,6 @@ def _read(handle, length: int):
             yield chunk
 
 
-def _r2_fallback(request, key: str):
-    """Redirect till /api/files hos frontenden som sidan kom från, som läser
-    filen ur R2; 404 när förfrågan inte kommer från en känd frontend."""
-    referer = urlsplit(request.headers.get("Referer", ""))
-    origin = f"{referer.scheme}://{referer.netloc}"
-    if origin not in settings.CORS_ALLOWED_ORIGINS:
-        return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
-    response = HttpResponseRedirect(f"{origin}/api/files?key={quote(key, safe='')}")
-    # Filen kan hamna på volymen senare; redirecten får inte sparas.
-    response["Cache-Control"] = "no-store"
-    return response
-
-
 def _owns_folder(user, key: str) -> bool:
     """Bara mappar som är en användares egna, ``<app>/<user id>/…``, kan
     tömmas av den användaren; övriga appars filer tas aldrig bort härifrån."""
@@ -110,14 +94,9 @@ class StoredFileView(APIView):
         return super().handle_exception(exc)
 
     def get(self, request, key: str):
-        try:
-            path = _path_for(key)
-        except _NotConfigured:
-            return _r2_fallback(request, key)
-        if path is None:
+        path = _path_for(key)
+        if path is None or not path.is_file():
             return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
-        if not path.is_file():
-            return _r2_fallback(request, key)
         size = path.stat().st_size
         try:
             byte_range = _byte_range(request.headers.get("Range", ""), size)
