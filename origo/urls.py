@@ -27,6 +27,9 @@ from origo.views import (
     HistoricalSheetStatusView,
     HistoricalSheetTileView,
     HistoricalOrthophotoTileView,
+    LegendParishesView,
+    ManorsView,
+    RuneImagesView,
     HistoricalPlacesView,
     HistoricalPlaceView,
     PlaceFolkloreView,
@@ -73,5 +76,8 @@ urlpatterns = [
     path('api/heritage-sites/', HeritageSitesView.as_view(), name='heritage-sites'),
     path('api/heritage-photos/', HeritagePhotosView.as_view(), name='heritage-photos'),
     path('api/place-folklore/', PlaceFolkloreView.as_view(), name='place-folklore'),
+    path('api/manors/', ManorsView.as_view(), name='manors'),
+    path('api/legend-parishes/', LegendParishesView.as_view(), name='legend-parishes'),
+    path('api/rune-images/<str:inscription_id>/', RuneImagesView.as_view(), name='rune-images'),
     path('api/heritage-sites/<str:kind>/<str:key>/', HeritageSiteView.as_view(), name='heritage-site'),
 ]

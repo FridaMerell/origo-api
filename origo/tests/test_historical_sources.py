@@ -3,7 +3,7 @@ from unittest import mock
 from django.core.cache import caches
 from django.test import SimpleTestCase, override_settings
 
-from origo.services import isof, ksamsok, kyrkor, lantmateriet_kartblad, lantmateriet_ortofoto, raa_lamningar, riksarkivet
+from origo.services import isof, ksamsok, kyrkor, lantmateriet_kartblad, lantmateriet_ortofoto, raa_lamningar, riksarkivet, runor, wikidata
 from origo.services.errors import ExternalServiceTooLargeError
 
 LOCMEM = {
@@ -772,6 +772,18 @@ class IsofTests(SimpleTestCase):
         self.assertEqual([card["id"] for card in name["cards"]], [1, 2])
         self.assertEqual(name["cards"][0]["image"], "https://names.example/v1/place-name-basis/1/image/front-side")
 
+    def test_the_parishes_with_legends_are_map_points_read_once(self):
+        parishes = {"data": [
+            {"id": "2095", "name": "Östervåla sn", "location": [60.176, 17.191], "doc_count": 1},
+            {"id": "2289", "name": "Upphärads sn", "location": [58.164, 12.292], "doc_count": 154},
+        ]}
+        with mock.patch("requests.get", return_value=FakeResponse(payload=parishes)) as get:
+            first = isof.legend_parishes_in_bbox((17.0, 59.5, 18.5, 60.5))
+            isof.legend_parishes_in_bbox((12.0, 58.0, 12.5, 58.5))
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(first, [{"id": "isof/2095", "kind": "legends", "name": "Östervåla sn",
+                                  "lon": 17.191, "lat": 60.176, "count": 1}])
+
     def test_legends_of_the_parish_are_read_with_their_text(self):
         parishes = {"data": [{"id": "2095", "name": "Östervåla sn", "location": [60.176, 17.191]}]}
         documents = {"data": [
@@ -787,10 +799,186 @@ class IsofTests(SimpleTestCase):
             return FakeResponse(payload=documents)
 
         with mock.patch("requests.get", side_effect=fake_get):
-            result = isof.legends("Östervåla", 17.2, 60.18)
+            result = isof.parish_legends("2095")
 
-        self.assertEqual(result["parish"], "Östervåla sn")
+        self.assertEqual((result["id"], result["kind"], result["name"]), ("isof/2095", "legends", "Östervåla sn"))
         self.assertEqual(result["legends"], [{
             "id": "1", "title": "Den arbetsgirige bonden", "text": "Det var en bonde …", "year": 1928,
             "categories": ["Kloka"], "source": "Odstedt 2004",
         }])
+
+
+WIKIDATA = {"SPARQL_URL": "https://sparql.example/sparql"}
+
+
+def _binding(**values):
+    return {name: {"value": value} for name, value in values.items()}
+
+
+@override_settings(CACHES=LOCMEM, WIKIDATA=WIKIDATA)
+class WikidataTests(SimpleTestCase):
+    def setUp(self):
+        caches["geodata"].clear()
+        caches["default"].clear()
+
+    def test_manors_in_a_view_with_the_bbr_facility_they_are(self):
+        # As answered live for Västra Ryd: Granhammar is a listed building, Tranbygge not.
+        rows = [
+            _binding(item="http://www.wikidata.org/entity/Q5595755", itemLabel="Granhammars slott",
+                     coord="Point(17.7770 59.5190)", soch="raa/bbr/21300000013545"),
+            _binding(item="http://www.wikidata.org/entity/Q5595755", itemLabel="Granhammars slott",
+                     coord="Point(17.7770 59.5190)", soch="raa/bbr/21300000013545"),
+            _binding(item="http://www.wikidata.org/entity/Q10701246", itemLabel="Tranbygge",
+                     coord="Point(17.73944444 59.54916667)"),
+            _binding(item="http://www.wikidata.org/entity/Q1", itemLabel="Utanför", coord="Point(17.9 59.9)"),
+        ]
+        with mock.patch("requests.get", return_value=FakeResponse(payload={"results": {"bindings": rows}})) as get:
+            manors = wikidata.manors_in_bbox((17.70, 59.48, 17.85, 59.56))
+
+        self.assertEqual(get.call_count, 2)  # two 0.5° tiles, across 59.5° N; each manor once
+        self.assertEqual(
+            [(m["id"], m["name"], m["same_as"]) for m in manors],
+            [("wikidata/Q5595755", "Granhammars slott", ["bbr/21300000013545"]), ("wikidata/Q10701246", "Tranbygge", [])],
+        )
+
+    def test_a_listed_building_s_facility_is_read_from_k_samsok(self):
+        record = {"field": [
+            {"name": "itemId", "content": "http://kulturarvsdata.se/raa/bbr/21400000696485"},
+            {"name": "itemLabel", "content": "GRANHAMMARS HERRGÅRD"},
+            {"name": "serviceName", "content": "bbrb"},
+            {"name": "isPartOf", "content": "http://kulturarvsdata.se/raa/bbr/21300000013545"},
+            {"name": "lon", "content": 17.7774},
+            {"name": "lat", "content": 59.5188},
+        ]}
+        self.assertEqual(ksamsok._item(record)["part_of"], ["bbr/21300000013545"])
+
+    def test_a_manor_with_its_article_picture_and_founding_year(self):
+        rows = [
+            _binding(itemLabel="Granhammars slott", itemDescription="herrgård i Västra Ryds socken",
+                     coord="Point(17.7770 59.5190)", typeLabel="herrgård", inception="1752-01-01T00:00:00Z",
+                     image="http://commons.wikimedia.org/wiki/Special:FilePath/Granhammar.jpg",
+                     article="https://sv.wikipedia.org/wiki/Granhammars_slott"),
+            _binding(itemLabel="Granhammars slott", coord="Point(17.7770 59.5190)", typeLabel="säteri",
+                     inception="1700-01-01T00:00:00Z"),
+        ]
+        with mock.patch("requests.get", return_value=FakeResponse(payload={"results": {"bindings": rows}})):
+            manor = wikidata.manor("Q5595755")
+
+        self.assertEqual(manor["url"], "https://sv.wikipedia.org/wiki/Granhammars_slott")
+        self.assertEqual(manor["manor"]["types"], ["herrgård", "säteri"])
+        self.assertEqual(manor["manor"]["inception"], 1700)
+        self.assertEqual(manor["manor"]["image"], "http://commons.wikimedia.org/wiki/Special:FilePath/Granhammar.jpg?width=640")
+
+    def test_an_id_that_is_no_item_is_not_asked_for(self):
+        with mock.patch("requests.get") as get:
+            self.assertIsNone(wikidata.manor("Q1 } ; DROP"))
+        get.assert_not_called()
+
+
+RUNOR = {"URL": "https://runor.example/api", "EDITION": "2020"}
+
+
+@override_settings(CACHES=LOCMEM, KSAMSOK={"URL": "https://ksamsok.example/api"}, RUNOR=RUNOR)
+class RuneTests(SimpleTestCase):
+    def setUp(self):
+        caches["geodata"].clear()
+        caches["default"].clear()
+
+    @staticmethod
+    def _rune(uuid, name, remains, lon=18.0685, lat=60.06):
+        return {"field": [
+            {"name": "itemId", "content": f"http://kulturarvsdata.se/uu/srdb/{uuid}"},
+            {"name": "itemLabel", "content": name},
+            {"name": "serviceName", "content": "srdb"},
+            *({"name": "sameAs", "content": f"http://kulturarvsdata.se/raa/lamning/{r}"} for r in remains),
+            {"name": "lon", "content": lon},
+            {"name": "lat", "content": lat},
+        ]}
+
+    def test_an_inscription_is_read_with_its_remains(self):
+        item = ksamsok._item(self._rune("c4cdaa0f-def8-49c0-a10a-f331cdbfcd54", "U 1126, Alunda kyrka",
+                                        ["27744ae6-6ca1-498b-a2a5-88abe3ffa456"]))
+        self.assertEqual((item["id"], item["kind"]), ("srdb/c4cdaa0f-def8-49c0-a10a-f331cdbfcd54", "rune"))
+        self.assertEqual(item["remains"], ["lamning/27744ae6-6ca1-498b-a2a5-88abe3ffa456"])
+
+    def test_a_remain_with_an_inscription_is_a_rune_dot_and_the_inscription_is_not_shown_twice(self):
+        # As around Alunda: U 1126 has its Runristning, U 1125 its Runristning
+        # and the grave field it stands in, U 1130 Klev no remain.
+        items = [
+            {"id": "lamning/a", "kind": "remain", "name": "Runristning", "lon": 18.0685, "lat": 60.06},
+            {"id": "lamning/b", "kind": "remain", "name": "Runristning", "lon": 18.0706, "lat": 60.0303},
+            {"id": "lamning/c", "kind": "remain", "name": "Grav- och boplatsområde", "lon": 18.0705, "lat": 60.0302},
+            {"id": "lamning/d", "kind": "remain", "name": "Husgrund, historisk tid", "lon": 18.05, "lat": 60.05},
+            {"id": "srdb/1", "kind": "rune", "name": "U 1126", "lon": 18.0685, "lat": 60.06, "remains": ["lamning/a"]},
+            {"id": "srdb/2", "kind": "rune", "name": "U 1125", "lon": 18.0706, "lat": 60.0303,
+             "remains": ["lamning/b", "lamning/c"]},
+            {"id": "srdb/3", "kind": "rune", "name": "U 1130", "lon": 18.0628, "lat": 60.0561, "remains": []},
+        ]
+        with mock.patch.object(ksamsok, "_items_around", return_value=items):
+            shown = ksamsok.sites_in_bbox((18.0, 60.0, 18.1, 60.1))
+        self.assertEqual(
+            sorted((s["id"], s["kind"]) for s in shown),
+            [("lamning/a", "rune"), ("lamning/b", "rune"), ("lamning/c", "remain"),
+             ("lamning/d", "remain"), ("srdb/3", "rune")],
+        )
+
+    def test_an_inscription_is_found_in_runor_by_its_uri(self):
+        uri = "http://kulturarvsdata.se/uu/srdb/c4cdaa0f-def8-49c0-a10a-f331cdbfcd54"
+        nearby = [
+            {"inscription_id": "i-1126", "uri": uri, "signum": "U 1126"},
+            {"inscription_id": "i-1129", "uri": "http://kulturarvsdata.se/uu/srdb/other", "signum": "U 1129"},
+        ]
+        record = {
+            "inscription_id": "i-1126", "uri": uri, "signum1": "U", "signum2": "1126", "artefact": "Runsten",
+            "period": {"sv": "Vikingatid"}, "material": {"material_free_text": "Granit"},
+            "profile_style": [{"style": "Pr 3"}, {"style": "Pr 4"}], "carver": [], "extant": True,
+            "original_location": {"original": False}, "placement": "Inmurad i östra sakristimuren.",
+            "notes": ["Nonsensinskrift."],
+            "runic_texts": [{"reading": "uluiu", "interpretations": [], "translations": [
+                {"translation": "…", "language": {"sv": "Engelska"}}]}],
+        }
+        images = [{"thumbnail_url": "https://pub.example/1/miniatyr", "url": "https://pub.example/1",
+                   "src_url": "https://pub.example/visa/1", "description": "Alunda kyrka. U 1128, U 1126."}]
+
+        def fake_get(url, params=None, **kwargs):
+            if url.endswith("/snrd/map"):
+                return FakeResponse(payload=nearby)
+            if url.endswith("/snrd/inscriptions/i-1126"):
+                return FakeResponse(payload=record)
+            if url.endswith("/runor/relations/images"):
+                self.assertEqual(params["uri"], uri)
+                return FakeResponse(payload=images)
+            raise AssertionError(f"unexpected request {url}")
+
+        with mock.patch("requests.get", side_effect=fake_get) as get:
+            [found] = runor.inscriptions([uri], 18.0685, 60.06)
+            runor.inscriptions([uri], 18.0685, 60.06)
+
+        self.assertEqual(get.call_count, 3)  # the second time all from the cache
+        self.assertEqual((found["signum"], found["style"], found["extant"], found["original_place"]),
+                         ("U 1126", "Pr 3, Pr 4", True, False))
+        self.assertEqual(found["images"]["images"][0]["image"], "https://pub.example/1")
+        self.assertEqual(found["texts"][0]["translations"], [{"language": "Engelska", "text": "…"}])
+
+    def test_the_pictures_are_given_a_page_at_a_time_from_one_request(self):
+        # Runor gives every picture at once (Sö 101 has 214); they are paged here.
+        uuid = "6017d525-9c49-4e43-af2d-977f10acc1ee"
+        record = {"inscription_id": uuid, "uri": "http://kulturarvsdata.se/uu/srdb/x"}
+        images = [{"thumbnail_url": f"https://pub.example/{n}/miniatyr", "url": f"https://pub.example/{n}"}
+                  for n in range(30)]
+
+        def fake_get(url, params=None, **kwargs):
+            if url.endswith(f"/snrd/inscriptions/{uuid}"):
+                return FakeResponse(payload=record)
+            return FakeResponse(payload=images)
+
+        with mock.patch("requests.get", side_effect=fake_get) as get:
+            first = runor.images_page(uuid, 1)
+            last = runor.images_page(uuid, 3)
+            beyond = runor.images_page(uuid, 9)
+
+        self.assertEqual(get.call_count, 2)  # the record and the pictures, once each
+        self.assertEqual((len(first["images"]), first["pages"], first["count"]), (12, 3, 30))
+        self.assertEqual([i["image"] for i in last["images"]], [f"https://pub.example/{n}" for n in range(24, 30)])
+        self.assertEqual(beyond["page"], 3)
+        self.assertIsNone(runor.images_page("../../x", 1))

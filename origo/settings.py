@@ -777,6 +777,26 @@ ISOF = {
     "CACHE_SECONDS": int(os.environ.get("ISOF_CACHE_SECONDS", str(60 * 60 * 24 * 7))),
 }
 
+# Runor (Riksantikvarieämbetet): Samnordisk runtextdatabas, the runic
+# inscriptions of a remain. No key. See origo/services/runor.py.
+RUNOR = {
+    "URL": os.environ.get("RUNOR_URL", "https://app.raa.se/open/runor/api"),
+    "EDITION": os.environ.get("RUNOR_EDITION", "2020"),
+    "USER_AGENT": os.environ.get("RUNOR_USER_AGENT", "origo"),
+    "TIMEOUT": float(os.environ.get("RUNOR_TIMEOUT", "20")),
+    "CACHE_SECONDS": int(os.environ.get("RUNOR_CACHE_SECONDS", str(60 * 60 * 24 * 7))),
+}
+
+# Wikidata's query service: manors (herrgårdar och säterier). No key; the
+# service asks for a User-Agent naming the client.
+WIKIDATA = {
+    "SPARQL_URL": os.environ.get("WIKIDATA_SPARQL_URL", "https://query.wikidata.org/sparql"),
+    "USER_AGENT": os.environ.get("WIKIDATA_USER_AGENT", "origo-historical-map/1.0"),
+    "TIMEOUT": float(os.environ.get("WIKIDATA_TIMEOUT", "60")),
+    "CACHE_SECONDS": int(os.environ.get("WIKIDATA_CACHE_SECONDS", str(60 * 60 * 24 * 30))),
+    "MAX_TILES": int(os.environ.get("WIKIDATA_MAX_TILES", "6")),
+}
+
 # K-samsök (Riksantikvarieämbetet): ancient and historical remains and listed
 # buildings, searched by bounding box. No key. See origo/services/ksamsok.py.
 KSAMSOK = {

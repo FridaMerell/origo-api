@@ -43,11 +43,20 @@ from origo.services.errors import (
 )
 
 ITEM_BASE = "http://kulturarvsdata.se/raa/"
-SERVICES = {"kmr_lamningar": "remain", "bbrb": "building"}
+# Samnordisk runtextdatabas (Uppsala universitet) is in K-samsök too, as
+# uu/srdb/<uuid>. Verified live: each inscription's owl:sameAs (list field
+# sameAs) names its remain, e.g. U 1126 is lamning/27744ae6-...; of the nine
+# around Alunda seven had one, U 1130 Klev and U 1131 Långörn none.
+RUNE_BASE = "http://kulturarvsdata.se/uu/"
+RUNE_REMAIN = "Runristning"
+SERVICES = {"kmr_lamningar": "remain", "bbrb": "building", "srdb": "rune"}
 # Verified live: a listed building comes as bbr/<digits> or bbrb/<digits>
 # (Morkarla kyrka is bbrb/21420000040601).
-ITEM_ID = re.compile(r"^(lamning/[0-9a-f-]{36}|bbrb?/\d{6,20})$")
-LIST_FIELDS = "itemId,itemLabel,serviceName,itemSpecification,lon,lat,url"
+ITEM_ID = re.compile(r"^(lamning/[0-9a-f-]{36}|bbrb?/\d{6,20}|srdb/[0-9a-f-]{36})$")
+# isPartOf: a listed building's facility (anläggning), e.g. Granhammars
+# herrgård bbr/21400000696485 is part of bbr/21300000013545 (verified live).
+# Wikidata names the facility, so a manor already on the map is known.
+LIST_FIELDS = "itemId,itemLabel,serviceName,itemSpecification,isPartOf,sameAs,lon,lat,url"
 # A building protected as a church (kulturmiljölagen chapter 4) is a church:
 # verified live, Alunda kyrka's itemSpecification is "Kyrkligt kulturminne.
 # 4 kap. KML". Its bbr id is the same number as Svenska kyrkan's register
@@ -224,13 +233,14 @@ def _item(record: dict[str, Any]) -> dict[str, Any] | None:
         lat = float(values["lat"][0])
     except (KeyError, IndexError, TypeError, ValueError):
         return None
-    if not item_uri.startswith(ITEM_BASE) or kind is None:
+    base = RUNE_BASE if kind == "rune" else ITEM_BASE
+    if kind is None or not item_uri.startswith(base):
         return None
     specification = (values.get("itemSpecification") or [None])[0]
     if kind == "building" and isinstance(specification, str) and specification.startswith(CHURCH_SPECIFICATION):
         kind = "church"
     item = {
-        "id": item_uri[len(ITEM_BASE):],
+        "id": item_uri[len(base):],
         "uri": item_uri,
         "kind": kind,
         "name": (values.get("itemLabel") or [None])[0],
@@ -238,6 +248,13 @@ def _item(record: dict[str, Any]) -> dict[str, Any] | None:
         "lat": lat,
         "url": (values.get("url") or [None])[0],
     }
+    facilities = [p[len(ITEM_BASE):] for p in values.get("isPartOf", []) if isinstance(p, str) and p.startswith(ITEM_BASE)]
+    if kind in ("building", "church") and facilities:
+        item["part_of"] = facilities
+    if kind == "rune":
+        item["remains"] = [
+            p[len(ITEM_BASE):] for p in values.get("sameAs", []) if isinstance(p, str) and p.startswith(f"{ITEM_BASE}lamning/")
+        ]
     return item
 
 
@@ -276,7 +293,7 @@ def _tile(x: int, y: int, config: dict[str, Any]) -> list[dict[str, Any]]:
     bbox = tuple(round(value * TILE_DEGREES, 5) for value in (x, y, x + 1, y + 1))
     try:
         return cache_singleflight(
-            f"ksamsok:tile:v2:{x}:{y}",
+            f"ksamsok:tile:v4:{x}:{y}",
             int(config.get("CACHE_SECONDS", 60 * 60 * 24 * 7)),
             lambda: _fetch_in_bbox(bbox, config),
             lock_seconds=120,
@@ -342,11 +359,43 @@ def sites_in_bbox(bbox: tuple[float, float, float, float]) -> list[dict[str, Any
     west, south, east, north = bbox
     items = _items_around(bbox, _config())
     merged = {remain["id"] for remain in _church_remains(items).values()}
-    return [
-        item
-        for item in items
-        if west <= item["lon"] <= east and south <= item["lat"] <= north and item["id"] not in merged
-    ]
+    # A remain with an inscription is a rune remain, its own dot; the
+    # inscription is that remain and is not shown again. An inscription
+    # without a remain on the map is a rune dot of its own.
+    inscribed = _inscribed_remains(items)
+    shown = []
+    for item in items:
+        if not (west <= item["lon"] <= east and south <= item["lat"] <= north) or item["id"] in merged:
+            continue
+        if item["kind"] == "rune" and any(remain in inscribed for remain in item["remains"]):
+            continue
+        if item["id"] in inscribed:
+            item = {**item, "kind": "rune"}
+        shown.append(item)
+    return shown
+
+
+def _inscribed_remains(items: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """The inscriptions of each remain among the items, by the remain's id."""
+    remains = {item["id"]: item for item in items if item["kind"] == "remain"}
+    inscribed: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        if item["kind"] != "rune":
+            continue
+        present = [remains[remain] for remain in item["remains"] if remain in remains]
+        # Verified live: U 1125 Krogsta names both its Runristning and the
+        # grave field it stands in; the stone is the Runristning.
+        own = [remain for remain in present if remain["name"] == RUNE_REMAIN] or present
+        for remain in own:
+            inscribed.setdefault(remain["id"], []).append(item)
+    return inscribed
+
+
+def remain_inscriptions(remain: dict[str, Any]) -> list[dict[str, Any]]:
+    """The runic inscriptions (uu/srdb items) of a remain, as the map pairs them."""
+    lon, lat = remain["lon"], remain["lat"]
+    items = _items_around((lon, lat, lon, lat), _config())
+    return _inscribed_remains(items).get(remain["id"], [])
 
 
 def church_remain(church: dict[str, Any]) -> dict[str, Any] | None:
@@ -357,7 +406,8 @@ def church_remain(church: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _fetch_site(item_id: str, config: dict[str, Any]) -> dict[str, Any] | None:
-    _total, records = _search_page(f'itemId="{ITEM_BASE}{item_id}"', LIST_FIELDS, 1, config)
+    base = RUNE_BASE if item_id.startswith("srdb/") else ITEM_BASE
+    _total, records = _search_page(f'itemId="{base}{item_id}"', LIST_FIELDS, 1, config)
     for record in records:
         item = _item(record)
         if item and item["id"] == item_id:
@@ -371,7 +421,7 @@ def site(item_id: str) -> dict[str, Any] | None:
         return None
     config = _config()
     return cache_singleflight(
-        f"ksamsok:item:v3:{item_id}",
+        f"ksamsok:item:v4:{item_id}",
         int(config.get("CACHE_SECONDS", 60 * 60 * 24 * 7)),
         lambda: _fetch_site(item_id, config),
     )

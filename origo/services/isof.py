@@ -194,8 +194,65 @@ def _fetch_legend_parishes(config: dict[str, Any]) -> list[dict[str, Any]]:
         location = row.get("location") if isinstance(row, dict) else None
         if not (isinstance(location, list) and len(location) == 2 and isinstance(row.get("name"), str)):
             continue
-        parishes.append({"id": row["id"], "name": row["name"], "lat": location[0], "lon": location[1]})
+        count = row.get("doc_count")
+        parishes.append({
+            "id": str(row["id"]),
+            "name": row["name"],
+            "lat": location[0],
+            "lon": location[1],
+            "count": count if isinstance(count, int) else None,
+        })
     return parishes
+
+
+def _legend_parishes(config: dict[str, Any]) -> list[dict[str, Any]]:
+    return cache_singleflight(
+        "isof:legend-parishes:v2",
+        int(config.get("CACHE_SECONDS", 60 * 60 * 24 * 7)),
+        lambda: _fetch_legend_parishes(config),
+    )
+
+
+def legend_parishes_in_bbox(bbox: tuple[float, float, float, float]) -> list[dict[str, Any]]:
+    """The parishes with legends inside the box, as map points. Sägenkartan
+    places a legend only by its parish (verified live: ``places`` holds the
+    parish and its centre), so a parish's legends are one point at its centre.
+    Read from the cached list of the 595 parishes: no request per view."""
+    west, south, east, north = bbox
+    return [
+        {
+            "id": f"isof/{parish['id']}",
+            "kind": "legends",
+            "name": parish["name"],
+            "lon": parish["lon"],
+            "lat": parish["lat"],
+            "count": parish["count"],
+        }
+        for parish in _legend_parishes(_config())
+        if west <= parish["lon"] <= east and south <= parish["lat"] <= north
+    ]
+
+
+def parish_legends(parish_id: str) -> dict[str, Any] | None:
+    """One parish's legends as a map point's details, or None."""
+    config = _config()
+    parish = next((p for p in _legend_parishes(config) if p["id"] == parish_id), None)
+    if parish is None:
+        return None
+    items = cache_singleflight(
+        f"isof:legends:v1:{parish_id}",
+        int(config.get("CACHE_SECONDS", 60 * 60 * 24 * 7)),
+        lambda: _fetch_legends(parish_id, config),
+    )
+    return {
+        "id": f"isof/{parish_id}",
+        "kind": "legends",
+        "name": parish["name"],
+        "lon": parish["lon"],
+        "lat": parish["lat"],
+        "description": [],
+        "legends": items,
+    }
 
 
 def _legend(source: dict[str, Any]) -> dict[str, Any] | None:
@@ -225,21 +282,3 @@ def _fetch_legends(parish_id: str, config: dict[str, Any]) -> list[dict[str, Any
     return [legend for legend in legends if legend]
 
 
-def legends(parish: str, lon: float, lat: float) -> dict[str, Any]:
-    """Sägenkartan's legends from the parish at the point:
-    ``{"parish": "Östervåla sn" | None, "legends": [...]}``."""
-    config = _config()
-    parishes = cache_singleflight(
-        "isof:legend-parishes:v1",
-        int(config.get("CACHE_SECONDS", 60 * 60 * 24 * 7)),
-        lambda: _fetch_legend_parishes(config),
-    )
-    found = _nearest(parishes, parish, lon, lat)
-    if found is None:
-        return {"parish": None, "legends": []}
-    items = cache_singleflight(
-        f"isof:legends:v1:{found['id']}",
-        int(config.get("CACHE_SECONDS", 60 * 60 * 24 * 7)),
-        lambda: _fetch_legends(str(found["id"]), config),
-    )
-    return {"parish": found["name"], "legends": items}
