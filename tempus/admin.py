@@ -1,5 +1,6 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 import tempus.models
+from geodata import areas
 from origo.admin import site
 from tempus.services.locale_sources import SOURCES
 from tempus.services.checklists import (
@@ -98,6 +99,24 @@ class RecordingAdmin(admin.ModelAdmin):
 class LocaleAdmin(admin.ModelAdmin):
     list_display=('id','name')
     readonly_fields=('id',)
+    actions = ("reload_map_data",)
+
+    @admin.action(description="Hämta om kartdata för valda platser")
+    def reload_map_data(self, request, queryset):
+        """The only way stored map blocks are replaced: refetch every block
+        covering each selected place (padded area), oversized places skipped."""
+        blocks = set()
+        skipped = []
+        for locale in queryset:
+            try:
+                areas.check_area(locale.geometry)
+                blocks.update(areas.blocks_for_area(locale.geometry))
+            except (areas.AreaTooLarge, TypeError, ValueError, KeyError) as exc:
+                skipped.append(f"{locale.name}: {exc}")
+        queued = areas.enqueue_blocks(sorted(blocks), force=True)
+        self.message_user(request, f"{queued} av {len(blocks)} kartblock köade för hämtning.")
+        for message in skipped:
+            self.message_user(request, f"Hoppades över – {message}", level=messages.WARNING)
 
 @admin.register(tempus.models.LandCoverFetch, site=site)
 class LandCoverFetchAdmin(admin.ModelAdmin):

@@ -28,12 +28,13 @@ from xml.sax.saxutils import quoteattr
 
 from django.conf import settings
 
+from origo.services.caching import cache_singleflight
+from origo.services.errors import retry_after_seconds
 from tempus.services.lantmateriet import (
     LantmaterietAPIError,
     LantmaterietConfigurationError,
     LantmaterietMapTooLargeError,
     LantmaterietRateLimitedError,
-    _cache_singleflight,
 )
 
 OBJECT_TYPE = "Vägnummer"
@@ -88,7 +89,9 @@ def _post(config: dict[str, Any], xml: str) -> list[dict[str, Any]]:
         raise TrafikverketAPIError("Could not reach Trafikverket.") from exc
 
     if response.status_code == 429:
-        raise LantmaterietRateLimitedError("Trafikverket is rate limiting requests.")
+        raise LantmaterietRateLimitedError(
+            "Trafikverket is rate limiting requests.", retry_after=retry_after_seconds(response)
+        )
 
     try:
         result = response.json()["RESPONSE"]["RESULT"][0]
@@ -199,4 +202,4 @@ def roads_in_geometry(geometry: dict[str, Any]) -> dict[str, Any]:
             skip += page_size
         return {"type": "FeatureCollection", "features": list(features.values())}
 
-    return _cache_singleflight(cache_key, config.get("CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    return cache_singleflight(cache_key, config.get("CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)

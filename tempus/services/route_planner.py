@@ -3,7 +3,7 @@ stop - ranked by species *variety and rarity*, never by raw report volume.
 
 Given a route ``LineString`` and a corridor width this module:
 
-1. walks the route at a regular stride (:func:`tempus.services.geo.densify`);
+1. walks the route at a regular stride (:func:`origo.services.geo.densify`);
 2. scores each sample point from a ``TaxonAggregation`` in its circle
    (:mod:`tempus.services.diversity`), reading each taxon's *rarity* from a
    precomputed ``significance`` (0..1) rather than a live corridor baseline;
@@ -31,7 +31,8 @@ import re
 
 from django.core.cache import cache
 
-from tempus.services import artdatabanken, diversity, geo
+from origo.services import geo
+from tempus.services import artdatabanken, diversity
 
 logger = logging.getLogger(__name__)
 

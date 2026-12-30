@@ -16,7 +16,8 @@ from tempus.api.common import PublicReadThrottle, SharedDataViewSet
 from tempus.models import GeoArea, LandCoverFetch, Locale, Phenophase, Source
 from tempus.serializers import GeoAreaSerializer, PhenophaseSerializer, SourceSerializer
 from tempus.serializers.geography import LocaleSerializer
-from tempus.services import geo, lantmateriet, openstreetmap, trafikverket
+from origo.services import geo
+from tempus.services import lantmateriet, openstreetmap, trafikverket
 from tempus.services.locale_sources import SOURCES
 
 

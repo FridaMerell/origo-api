@@ -10,13 +10,14 @@ A separate receiver emits a PostgreSQL ``NOTIFY`` on commit for every new
 ``BirdnetDetection`` so the BirdNET SSE stream (:class:`tempus.views.
 BirdnetDetectionStreamView`) can block on ``LISTEN`` instead of polling.
 
-A fourth receiver prefetches a Locale's padded Lantmäteriet land-cover,
-hydrography, and place-name area (see
-:func:`tempus.tasks.fetch_locale_land_cover`) on every save, since a
-geometry edit needs re-fetching just as much as a brand-new Locale does.
+A fourth receiver queues the map blocks covering a Locale's padded area (see
+:func:`geodata.areas.enqueue_blocks`) on every save, since a geometry edit can
+need blocks a brand-new Locale would. Blocks already stored are not fetched
+again; only an explicit reload in the admin replaces them.
 """
 
 import json
+import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -24,8 +25,11 @@ from django.db import connection, transaction
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 
+from geodata import areas
 from tempus.models import BIRDNET_DETECTION_CHANNEL, BirdnetDetection, GeoArea, Locale, Species
 from tempus import tasks
+
+logger = logging.getLogger(__name__)
 
 
 _defer_species_phenograms = ContextVar(
@@ -62,9 +66,18 @@ def fan_out_area_phenograms_on_create(sender, instance, created, **kwargs):
 
 @receiver(post_save, sender=Locale, dispatch_uid="tempus_locale_land_cover_prefetch")
 def prefetch_locale_land_cover(sender, instance, created, **kwargs):
-    transaction.on_commit(
-        lambda: tasks.fetch_locale_land_cover.enqueue(str(instance.pk))
-    )
+    if not instance.geometry:
+        return
+    geometry = instance.geometry
+    # The API refuses oversized places (LocaleSerializer); this also covers
+    # saves that bypass it, such as the admin, so they never queue a huge area.
+    try:
+        areas.check_area(geometry)
+        blocks = areas.blocks_for_area(geometry)
+    except (areas.AreaTooLarge, TypeError, ValueError, KeyError) as exc:
+        logger.warning("Locale %s: map data not queued: %s", instance.pk, exc)
+        return
+    transaction.on_commit(lambda: areas.enqueue_blocks(blocks))
 
 
 @receiver(

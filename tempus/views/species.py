@@ -200,15 +200,32 @@ class SpeciesViewSet(SharedDataViewSet):
     lookup_field = "dyntaxa_taxon_id"
     pagination_class = StandardPagination
 
+    # Arter, kategorier och lagrade fenogram går att läsa utan session: de
+    # kommer ur öppna Artdatabanken-data. Allt annat kräver inloggning.
+    # PublicReadThrottle begränsar bara anonyma anrop.
+    throttle_classes = [PublicReadThrottle]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve") or (
+            self.action == "phenogram" and self.request.method == "GET"
+        ):
+            return [permissions.AllowAny()]
+        return super().get_permissions()
+
     def get_queryset(self):
         user = self.request.user
-        followed = SpeciesFollow.objects.filter(
-            species=OuterRef("pk"), user=user
+        # En anonym besökare följer inget och har inga checklistor.
+        follows = (
+            SpeciesFollow.objects.filter(species=OuterRef("pk"), user=user)
+            if user.is_authenticated
+            else SpeciesFollow.objects.none()
         )
-        is_notify = SpeciesFollow.objects.filter(
-            species=OuterRef("pk"), user=user
-        ).filter(
-            notifications_enabled=True
+        followed = follows
+        is_notify = follows.filter(notifications_enabled=True)
+        checklist_items = (
+            ChecklistItem.objects.filter(checklist__user=user).select_related("checklist")
+            if user.is_authenticated
+            else ChecklistItem.objects.none()
         )
         # ``api_data`` is retained for refresh bookkeeping but is not part of
         # the public response. Avoid loading it for every row in the catalogue.
@@ -228,9 +245,7 @@ class SpeciesViewSet(SharedDataViewSet):
                 ),
                 Prefetch(
                     "checklist_items",
-                    queryset=ChecklistItem.objects.filter(
-                        checklist__user=user
-                    ).select_related("checklist"),
+                    queryset=checklist_items,
                     to_attr="user_checklist_items",
                 )
             )
@@ -757,6 +772,10 @@ class SpeciesViewSet(SharedDataViewSet):
         )
         if row is not None and not refresh:
             return Response(PhenogramSerializer(row).data)
+        # En anonym läsning, till exempel en sökmotor, startar aldrig ett bygge:
+        # det skulle hämta från Artdatabanken för varje art som besöks.
+        if not request.user.is_authenticated:
+            return Response(status=status.HTTP_404_NOT_FOUND)
 
         _generation, queued = tasks.enqueue_phenogram_generation(
             str(species.pk),
@@ -927,6 +946,13 @@ class SpeciesCategoryViewSet(SharedDataViewSet):
     ]
     ordering = [ "label","taxon_id"]
     lookup_field = "taxon_id"
+    # Kategorierna går att läsa utan session; skrivningar kräver fortfarande personal.
+    throttle_classes = [PublicReadThrottle]
+
+    def get_permissions(self):
+        if self.action in ("list", "retrieve"):
+            return [permissions.AllowAny()]
+        return super().get_permissions()
 
     def get_queryset(self):
         queryset = super().get_queryset()

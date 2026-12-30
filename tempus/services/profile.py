@@ -22,7 +22,7 @@ from tempus.models import (
     Route,
     SpeciesFollow,
 )
-from tempus.services.geo import haversine_m
+from origo.services.geo import haversine_m
 from tempus.services.route_planner import _redlist_code
 from tempus.services.year_summary import STOCKHOLM, _first_observation, rarest
 

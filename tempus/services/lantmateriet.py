@@ -8,91 +8,41 @@ identifier and properties unchanged instead of a brittle local mapping.
 from base64 import b64encode
 from hashlib import sha256
 import json
-import time
 from typing import Any, Callable
 
 from django.conf import settings
 from django.core.cache import caches
 from django.utils.connection import ConnectionProxy
 
-from tempus.services import geo
+from origo.services import geo
+from origo.services.caching import cache_singleflight
+from origo.services.errors import (
+    ExternalServiceConfigurationError,
+    ExternalServiceError,
+    ExternalServiceRateLimitedError,
+    ExternalServiceTooLargeError,
+    raise_for_status,
+)
 
 # Persistent PostgreSQL-backed cache (see CACHES["geodata"] in settings), not
 # the default cache: geodata must survive deploys and must not be evicted.
 cache = ConnectionProxy(caches, "geodata")
 
-_MISSING = object()
 
-
-def _cache_singleflight(cache_key: str, timeout: int, fetch: Callable[[], Any]) -> Any:
-    """Fetch-and-cache, but coalesce concurrent identical requests into ONE
-    live call instead of each independently missing the cache and hitting
-    Lantmäteriet at once.
-
-    Confirmed live: several requests for the exact same, already-cached-once
-    Locale arrived within the same second and were 429'd — a classic
-    thundering herd, not a cache-key mismatch (the underlying cache design
-    was already correct; nothing here was expiring or being recomputed
-    wastefully once populated). Each of those concurrent requests started
-    before the first one finished and wrote its result to the cache, so all
-    of them independently queried Lantmäteriet, and Lantmäteriet's own rate
-    limit rejected several of them.
-
-    `cache.add` is atomic (set-if-not-present) and used as a lock: the first
-    caller to add the lock key wins the right to actually fetch; everyone
-    else polls the real cache key briefly for that winner's result instead
-    of fetching themselves. If the winner never finishes in time (crashed,
-    slow, or errored — cache.add's own timeout expires the lock either way),
-    a waiter fetches for itself rather than hanging forever.
-    """
-    cached = cache.get(cache_key, _MISSING)
-    if cached is not _MISSING:
-        return cached
-
-    lock_key = f"{cache_key}:lock"
-    if cache.add(lock_key, 1, timeout=30):
-        try:
-            result = fetch()
-        except Exception:
-            cache.delete(lock_key)
-            raise
-        cache.set(cache_key, result, timeout=timeout)
-        cache.delete(lock_key)
-        return result
-
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        cached = cache.get(cache_key, _MISSING)
-        if cached is not _MISSING:
-            return cached
-        time.sleep(0.2)
-    # The winner didn't finish (or its result already expired) within our
-    # wait budget — fetch it ourselves rather than blocking indefinitely.
-    # Still cache it: a slow winner does not mean every future request
-    # should also pay for its own live fetch.
-    result = fetch()
-    cache.set(cache_key, result, timeout=timeout)
-    return result
-
-
-class LantmaterietConfigurationError(RuntimeError):
+class LantmaterietConfigurationError(ExternalServiceConfigurationError):
     """Raised when the Marktäcke Direct integration lacks credentials."""
 
 
-class LantmaterietAPIError(RuntimeError):
+class LantmaterietAPIError(ExternalServiceError):
     """Raised when Lantmäteriet cannot serve a valid response."""
 
 
-class LantmaterietMapTooLargeError(LantmaterietAPIError):
+class LantmaterietMapTooLargeError(LantmaterietAPIError, ExternalServiceTooLargeError):
     """Raised when a Locale would produce an unsafe number of map features."""
 
 
-class LantmaterietRateLimitedError(LantmaterietAPIError):
+class LantmaterietRateLimitedError(LantmaterietAPIError, ExternalServiceRateLimitedError):
     """Raised when Lantmäteriet throttles requests (HTTP 429)."""
-
-    def __init__(self, message: str, retry_after: int | None = None):
-        super().__init__(message)
-        self.retry_after = retry_after
 
 
 # Marktäcke Direkt's collection IDs, hardcoded rather than discovered live on
@@ -110,22 +60,11 @@ DEFAULT_COLLECTION_IDS: tuple[str, ...] = ("markytor", "sankmarksytor")
 
 def _raise_for_status(response: Any, service_name: str) -> None:
     """Translate a non-OK Lantmäteriet response, honouring 429 Retry-After."""
-    if response.ok:
-        return
-    if response.status_code == 429:
-        retry_after = None
-        header_value = response.headers.get("Retry-After")
-        if header_value is not None:
-            try:
-                retry_after = int(float(header_value))
-            except ValueError:
-                retry_after = None
-        raise LantmaterietRateLimitedError(
-            f"Lantmäteriet {service_name} is rate limiting requests.",
-            retry_after=retry_after,
-        )
-    raise LantmaterietAPIError(
-        f"Lantmäteriet {service_name} returned HTTP {response.status_code}."
+    raise_for_status(
+        response,
+        f"Lantmäteriet {service_name}",
+        error=LantmaterietAPIError,
+        rate_limited_error=LantmaterietRateLimitedError,
     )
 
 
@@ -257,7 +196,7 @@ def land_cover_at_point(longitude: float, latitude: float) -> dict[str, Any] | N
             "features": features_at_point,
         }
 
-    return _cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    return cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
 
 
 def land_cover_map(
@@ -332,7 +271,7 @@ def land_cover_map(
     # token cache above (see _authorization_header), which stays short and
     # tied to the token's own real expiry.
     #
-    # Wrapped in _cache_singleflight, not a plain cache.get/set: confirmed
+    # Wrapped in cache_singleflight, not a plain cache.get/set: confirmed
     # live, several requests for the exact same (already cacheable) Locale
     # arrived within the same second and were 429'd, because each one
     # independently missed the cache before the first had finished writing
@@ -379,7 +318,7 @@ def land_cover_map(
                 )
         return {"type": "FeatureCollection", "features": features}
 
-    return _cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    return cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
 
 
 def land_cover_in_bbox(
@@ -503,7 +442,7 @@ def land_cover_by_types_in_bbox(
                 )
         return {"type": "FeatureCollection", "features": features}
 
-    return _cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    return cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
 
 
 def buffered_bbox(
@@ -639,7 +578,7 @@ def land_cover_summary_in_bbox(bbox: tuple[float, float, float, float]) -> dict[
             )
         return {"type": "FeatureCollection", "features": features}
 
-    return _cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    return cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
 
 
 def land_cover_overview_in_bbox(bbox: tuple[float, float, float, float]) -> dict[str, Any]:
@@ -729,7 +668,7 @@ def land_cover_overview_in_bbox(bbox: tuple[float, float, float, float]) -> dict
             )
         return {"type": "FeatureCollection", "features": features}
 
-    return _cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    return cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
 
 
 def _reject_oversized_bbox(
@@ -928,7 +867,7 @@ def _administrative_boundaries_for_geometry(
                 )
         return {"type": "FeatureCollection", "features": features}
 
-    return _cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    return cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
 
 
 def _collection_features_in_bbox(
@@ -1105,7 +1044,7 @@ def _discover_administrative_collections(
             )
         return {kind: _current_administrative_collection_id(ids) for kind, ids in candidates.items()}
 
-    result = _cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    result = cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
     return result
 
 
@@ -1341,7 +1280,7 @@ def hydrography_map(
                 )
         return {"type": "FeatureCollection", "features": features}
 
-    return _cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
+    return cache_singleflight(cache_key, config.get("MAP_CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch)
 
 
 # --- Ortnamn Direkt (place names) -------------------------------------------
@@ -1523,7 +1462,7 @@ def place_names_search(
                 )
         return {"total": payload.get("totaltAntal", len(features)), "features": features}
 
-    return _cache_singleflight(
+    return cache_singleflight(
         cache_key, config.get("CACHE_SECONDS", 60 * 60 * 24 * 30), _fetch
     )
 
@@ -1622,7 +1561,7 @@ def buildings_in_geometry(geometry: dict[str, Any]) -> dict[str, Any]:
     Tiles ``geometry`` into chunks respecting ``MAX_AREA_SQM``/
     ``MAX_PERIMETER_M`` (see module notes above), queries
     ``POST /referens/geometri`` per tile, and merges + dedups the results by
-    building id. Each tile is itself cached via ``_cache_singleflight``, so
+    building id. Each tile is itself cached via ``cache_singleflight``, so
     re-fetching an unchanged area does not re-hit Lantmäteriet tile by tile.
 
     Raises ``LantmaterietMapTooLargeError`` if the geometry would need more
@@ -1693,7 +1632,7 @@ def buildings_in_geometry(geometry: dict[str, Any]) -> dict[str, Any]:
             continue
         tile_geometry = mapping(tile_shape)
         cache_key = _byggnad_cache_key(tile_geometry)
-        payload = _cache_singleflight(
+        payload = cache_singleflight(
             cache_key,
             config.get("CACHE_SECONDS", 60 * 60 * 24 * 30),
             lambda tile_geometry=tile_geometry: _fetch_tile(tile_geometry),

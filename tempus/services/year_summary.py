@@ -15,7 +15,7 @@ from django.db.models.functions import ExtractMonth, ExtractYear
 
 from tempus.models import GeoArea, Observation, Phenogram
 from tempus.services.diversity import RED_LIST_BUMP
-from tempus.services.geo import haversine_m, point_in_multipolygon
+from origo.services.geo import haversine_m, point_in_multipolygon
 from tempus.services.route_planner import _redlist_code
 
 STOCKHOLM = ZoneInfo("Europe/Stockholm")

@@ -27,12 +27,13 @@ from typing import Any
 
 from django.conf import settings
 
+from origo.services.caching import cache_singleflight
+from origo.services.errors import retry_after_seconds
 from tempus.services.lantmateriet import (
     LantmaterietAPIError,
     LantmaterietConfigurationError,
     LantmaterietMapTooLargeError,
     LantmaterietRateLimitedError,
-    _cache_singleflight,
 )
 
 
@@ -124,7 +125,9 @@ def _overpass_elements(query_body: str, config: dict[str, Any]) -> list[dict[str
         time.sleep(config.get("RETRY_WAIT_SECONDS", 10) * (attempt + 1))
 
     if response.status_code == 429:
-        raise LantmaterietRateLimitedError("Overpass is rate limiting requests.")
+        raise LantmaterietRateLimitedError(
+            "Overpass is rate limiting requests.", retry_after=retry_after_seconds(response)
+        )
     if not response.ok:
         raise OverpassAPIError(f"Overpass returned HTTP {response.status_code}.")
     try:
@@ -195,7 +198,7 @@ def place_names_in_geometry(geometry: dict[str, Any]) -> dict[str, Any]:
             )
         return {"type": "FeatureCollection", "features": features}
 
-    return _cache_singleflight(
+    return cache_singleflight(
         _cache_key("overpass-place-names", geometry),
         config.get("CACHE_SECONDS", 60 * 60 * 24 * 30),
         _fetch,
@@ -259,7 +262,7 @@ def buildings_in_geometry(geometry: dict[str, Any]) -> dict[str, Any]:
             )
         return {"type": "FeatureCollection", "features": features}
 
-    return _cache_singleflight(
+    return cache_singleflight(
         _cache_key("overpass-buildings", geometry),
         config.get("CACHE_SECONDS", 60 * 60 * 24 * 30),
         _fetch,

@@ -22,7 +22,7 @@ declustering
 
 import datetime
 
-from tempus.services.geo import haversine_m as _haversine_m
+from origo.services.geo import haversine_m as _haversine_m
 
 Phenogram = dict[int, float]
 WEEKS = list(range(1, 53))

@@ -10,7 +10,7 @@ from django.db import transaction
 from django.db.models import Case, Max, Prefetch, When
 
 from tempus.models import Checklist, ChecklistItem, Locale, Observation, SpeciesCategory
-from tempus.services.geo import point_in_multipolygon
+from origo.services.geo import point_in_multipolygon
 
 
 def checklist_location_matches(
