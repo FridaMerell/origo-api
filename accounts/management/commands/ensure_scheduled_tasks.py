@@ -8,6 +8,7 @@ from accounts.tasks import purge_dead_web_push_subscriptions
 from apsis.tasks import next_newsletter_run, send_weekly_apsis_newsletter
 from caelus.tasks import next_alert_run, notify_upcoming_sky_events
 from flux.tasks import notify_flux_task_deadlines
+from origo.tasks import refresh_historical_sheet_index
 from sigishund.daily import next_daily_run
 from sigishund.tasks import send_daily_photo
 from tempus.tasks import (
@@ -54,3 +55,5 @@ class Command(BaseCommand):
         self._ensure(send_daily_photo, run_after=next_daily_run())
         self._ensure(purge_dead_web_push_subscriptions)
         self._ensure(purge_birdnet_detections)
+        # Runs at once: the historical map sheets are found through its index.
+        self._ensure(refresh_historical_sheet_index)
