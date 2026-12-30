@@ -25,7 +25,7 @@ from django.core.cache import cache
 from django.utils import timezone
 from django.utils.html import strip_tags
 
-from tempus.services.geo import haversine_m, sweref99tm_to_wgs84
+from origo.services.geo import haversine_m, sweref99tm_to_wgs84
 
 PLATSER_BASE_URL = "https://api.svenskakyrkan.se/platser/v4"
 KBR_BASE_URL = "https://api.svenskakyrkan.se/kbr/api"
