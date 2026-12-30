@@ -110,6 +110,16 @@ def _read(handle, length: int):
             yield chunk
 
 
+def _write_failed(path: Path, exc: OSError) -> Response:
+    """Svar när filen inte gick att skriva: operativsystemets orsak i svaret,
+    sökvägen bara i serverns logg."""
+    logger.error("Kunde inte skriva %s på filvolymen: %s", path, exc)
+    return Response(
+        {"detail": f"Filen kunde inte sparas på filvolymen: {exc.strerror or type(exc).__name__}."},
+        status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+    )
+
+
 def _owns_folder(user, key: str) -> bool:
     """Bara mappar som är en användares egna, ``<app>/<user id>/…``, kan
     tömmas av den användaren; övriga appars filer tas aldrig bort härifrån."""
@@ -222,16 +232,21 @@ class StoredFileView(APIView):
                 {"detail": f"Filvolymen är inte monterad på {root}."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        path.parent.mkdir(parents=True, exist_ok=True)
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             # Nycklarna är unika; en befintlig fil skrivs aldrig över.
             handle = path.open("xb")
         except FileExistsError:
             return Response({"detail": "Filen finns redan."}, status=status.HTTP_409_CONFLICT)
+        except OSError as exc:
+            return _write_failed(path, exc)
         try:
             with handle:
                 for chunk in upload.chunks():
                     handle.write(chunk)
+        except OSError as exc:
+            path.unlink(missing_ok=True)
+            return _write_failed(path, exc)
         except BaseException:
             path.unlink(missing_ok=True)
             raise

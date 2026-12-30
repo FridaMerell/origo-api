@@ -69,7 +69,12 @@ def _external(call: Callable[[], Any], not_found: str | None = None) -> Response
         return _error_response(exc)
     if result is None and not_found:
         return Response({"detail": not_found}, status=status.HTTP_404_NOT_FOUND)
-    return Response(result)
+    response = Response(result)
+    # Ett svar där en av källorna inte svarade (``<namn>_error``) är ofullständigt
+    # och får inte sparas; nästa hämtning kan få med den.
+    if isinstance(result, dict) and any(key.endswith("_error") and value for key, value in result.items()):
+        response["Cache-Control"] = "no-store"
+    return response
 
 
 class _AreaView(APIView):
