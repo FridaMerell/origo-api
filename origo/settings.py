@@ -755,6 +755,9 @@ LANTMATERIET_HISTORICAL_SHEETS = {
     "FTP_HOST": os.environ.get("LANTMATERIET_OPENDATA_FTP_HOST", "download-opendata.lantmateriet.se"),
     "ROOT": os.environ.get("HISTORICAL_SHEETS_ROOT", str(Path(GEODATA["ROOT"]) / "historical-sheets")),
     "TIMEOUT": float(os.environ.get("LANTMATERIET_OPENDATA_FTP_TIMEOUT", "60")),
+    # Every edition within this distance of a house is fetched and cut into
+    # tiles in the background, before anyone looks at the map.
+    "PRELOAD_RADIUS_METRES": float(os.environ.get("HISTORICAL_SHEETS_PRELOAD_RADIUS_METRES", "10000")),
 }
 
 # RAÄ's view service for remains: the register's facts for one remain (RAÄ

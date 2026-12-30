@@ -86,14 +86,16 @@ def _window(data):
     )
 
 
-def alignment_matrix_payload(alignment_set, user, offset=0, limit=DEFAULT_WINDOW):
+def alignment_matrix_payload(alignment_set, user, offset=0, limit=DEFAULT_WINDOW, edition_id=None):
     """Rows ``offset .. offset + limit`` of the grid, one cell per edition.
 
     A cell is ``{alignment_version, kind, units}``: ``text`` (one or more paragraphs), ``gap``
     (an empty cell inside the edition) or ``end`` (the edition has no more paragraphs).
+
+    Med ``edition_id`` bara den utgåvan, utan luckor; radnumren räknas då inom utgåvan.
     """
 
-    grid = Grid(alignment_set)
+    grid = Grid(alignment_set, edition_id)
     total_rows = grid.total_rows
     # The window is always one whole book page: the page holding row ``offset``. Pages break
     # at every chapter of the reference edition, so a chapter always starts on a new page.
@@ -255,10 +257,14 @@ class AlignmentSetViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get"], url_path="matrix")
     def matrix(self, request, pk=None):
-        """The parallel-reading grid: rows of per-edition cells, windowed by ``offset``/``limit``."""
+        """The parallel-reading grid: rows of per-edition cells, windowed by ``offset``/``limit``.
+
+        ``edition`` ger bara den utgåvans text, för att läsa den som en bok.
+        """
 
         alignment_set = get_object_or_404(self.get_queryset(), pk=pk)
         offset, limit = _window(request.query_params)
+        only_edition = _int(request.query_params, "edition") if request.query_params.get("edition") else None
         focus_row = None
         unit_param = request.query_params.get("unit")
         if unit_param:
@@ -267,7 +273,7 @@ class AlignmentSetViewSet(viewsets.ModelViewSet):
             # cell in this set, so a stale link just falls back to the requested window.
             unit_id = _int(request.query_params, "unit")
             edition_id = TextUnit.objects.filter(pk=unit_id).values_list("version_id", flat=True).first()
-            grid = Grid(alignment_set)
+            grid = Grid(alignment_set, only_edition)
             column = next((c for c in grid.columns if c.version.text_version_id == edition_id), None)
             if column is not None:
                 focus_row = grid.row_for_unit(column.version.id, unit_id)
@@ -277,10 +283,17 @@ class AlignmentSetViewSet(viewsets.ModelViewSet):
             # Open where the user last was: the row of their saved reading position.
             progress = ReadingProgress.objects.filter(user=request.user, work_id=alignment_set.work_id).first()
             if progress is not None:
-                focus_row = Grid(alignment_set).row_at_position(progress.position)
+                grid = Grid(alignment_set)
+                if only_edition is None:
+                    focus_row = grid.row_at_position(progress.position)
+                else:
+                    # Utan luckor och sammanslagningar är styckets rad dess plats i utgåvan.
+                    unit_id = grid.unit_at_position(only_edition, progress.position)
+                    column = next((c for c in grid.columns if c.version.text_version_id == only_edition), None)
+                    focus_row = None if unit_id is None else column.index_of[unit_id]
                 if focus_row is not None:
                     offset = focus_row  # the payload opens the page that holds it
-        payload = alignment_matrix_payload(alignment_set, request.user, offset, limit)
+        payload = alignment_matrix_payload(alignment_set, request.user, offset, limit, only_edition)
         if focus_row is not None:
             payload["focus_row"] = focus_row
         return Response(payload)

@@ -4,10 +4,23 @@ the open sheets from 1860-1890s).
 
 All are open data on Lantmäteriet's anonymous FTP server
 (download-opendata.lantmateriet.se); there is no view service or API for
-them. A sheet is a large scanned GeoTIFF, so it is fetched once, the first
-time a view needs it, by a background task (``prepare_sheet``) that stores a
-small copy on the geodata volume: JPEG-compressed, tiled, with overviews.
-Tiles are then cut from those copies on request.
+them. A sheet is a large scanned GeoTIFF. A background task
+(``prepare_sheet``) fetches it once and keeps a small copy on the geodata
+volume, then cuts the copy into map tiles (WebP, zoom ``MIN_ZOOM`` to the
+series' ``MAX_ZOOM``) that are stored beside it. A tile request only reads
+those files; nothing is fetched or reprojected while the map is looked at.
+
+The sheets are preloaded around every house (``preload_around``, a daily
+task and one when a house is saved). A view never queues a sheet: outside
+the preloaded areas the map says so.
+
+Editions (verified live, December 2026): Ekonomiska kartan has 2-4 editions
+of 334 of its 11 573 sheets, all kept, one file each; Häradsekonomiska
+kartan and Generalstabskartan have one scan a sheet. An edition is the unit
+that is stored; a view picks, per sheet, the newest edition not after the
+chosen year (else the sheet's oldest).
+Ekonomiska kartan's folder Norrlands_inland (double sheets, no world file)
+is not read.
 
 How the sheets are placed (verified live):
 
@@ -34,8 +47,10 @@ The index of every series is built by a background task
 
 import ftplib
 import json
+import math
 import os
 import re
+import shutil
 import struct
 import tempfile
 import threading
@@ -49,7 +64,6 @@ from django.core.cache import caches
 from origo.services.errors import (
     ExternalServiceConfigurationError,
     ExternalServiceError,
-    ExternalServiceTooLargeError,
 )
 
 HARAD = "haradsekonomiska"
@@ -69,13 +83,20 @@ EKONOMISKA_NAME = re.compile(r"^133_(\d+)([a-z])(\d)([a-j])(\d\d)(-\d+)?_0_b2\.t
 TILE_SIZE = 512
 # Same tile zooms as the orthophotos: tile zoom 11 shows at map zoom 12.
 MIN_ZOOM = 11
-MAX_ZOOM = 17
+# The highest zoom whose tiles are stored: past it a tile would only
+# enlarge the scan, which the map does itself. A 512 px tile at zoom 15 is
+# 1.2 m a pixel on the ground at 60° N: Ekonomiska kartan is scanned at 1 m
+# a pixel, Häradsekonomiska kartan at about 2 m (5940 px over 11.9 km);
+# Generalstabskartan is 1:100 000, its zoom 13 tile 4.8 m a pixel.
+MAX_ZOOM = {HARAD: 15, EKONOMISKA: 15, GENERALSTAB: 13}
 HALF_WORLD = 20037508.342789244
-# How many sheets one view may set to be prepared. A Häradsekonomisk sheet
-# is about 12 × 9 km and its scan 80-190 MB; an Ekonomisk sheet 5 × 5 km and
-# about 70 MB. More than this in view means: zoom in.
-MAX_SHEETS_IN_VIEW = 12
-QUEUED_SECONDS = 60 * 60
+WEBP_QUALITY = 82
+# The index's layout; an index of another layout is read again.
+INDEX_VERSION = 2
+# A queued edition is shown as being prepared for at most this long, also
+# if the worker never runs the task; then the next preload queues it again.
+QUEUED_SECONDS = 24 * 60 * 60
+INDEX_QUEUED_SECONDS = 60 * 60
 INDEX_MEMORY: dict[str, Any] = {}
 _INDEX_LOCK = threading.Lock()
 
@@ -90,6 +111,11 @@ class SheetError(ExternalServiceError):
 
 class SheetIndexNotReadyError(SheetError):
     """Raised when the sheet index has not been built yet."""
+
+
+class SheetFetchError(SheetError):
+    """Raised when Lantmäteriet's FTP server cannot be reached or does not
+    send a file: worth trying again later, unlike a scan that cannot be read."""
 
 
 def _config() -> dict[str, Any]:
@@ -107,12 +133,30 @@ def _index_path() -> Path:
     return _root() / "index.json"
 
 
-def sheet_path(series: str, sheet_id: str) -> Path:
-    return _root() / series / f"{sheet_id}.tif"
+def sheet_path(series: str, edition_id: str) -> Path:
+    """The edition's tiled copy of the scan."""
+    return _root() / series / f"{edition_id}.tif"
 
 
-def _failed_path(series: str, sheet_id: str) -> Path:
-    return _root() / series / f"{sheet_id}.failed"
+def _failed_path(series: str, edition_id: str) -> Path:
+    return _root() / series / f"{edition_id}.failed"
+
+
+def _tiles_dir(series: str, edition_id: str) -> Path:
+    return _root() / series / "tiles" / edition_id
+
+
+def _done_path(series: str, edition_id: str) -> Path:
+    """Written last, when every tile of the edition is stored."""
+    return _tiles_dir(series, edition_id) / "done"
+
+
+def is_ready(series: str, edition_id: str) -> bool:
+    return _done_path(series, edition_id).exists()
+
+
+def _queued_key(series: str, edition_id: str) -> str:
+    return f"kartblad:queued:{series}:{edition_id}"
 
 
 # --- FTP ---------------------------------------------------------------------
@@ -124,7 +168,7 @@ def _ftp() -> ftplib.FTP:
         ftp = ftplib.FTP(config["FTP_HOST"], timeout=float(config.get("TIMEOUT", 60)), encoding="utf-8")
         ftp.login()
     except (OSError, ftplib.Error) as exc:
-        raise SheetError("Could not reach Lantmäteriet's FTP server.") from exc
+        raise SheetFetchError("Could not reach Lantmäteriet's FTP server.") from exc
     return ftp
 
 
@@ -132,16 +176,16 @@ def _names(ftp: ftplib.FTP, directory: str) -> list[str]:
     """The entries of a directory, as bare names."""
     try:
         return [entry.rsplit("/", 1)[-1] for entry in ftp.nlst(directory)]
-    except ftplib.Error as exc:
-        raise SheetError(f"Lantmäteriet's FTP server could not list {directory}.") from exc
+    except (OSError, ftplib.Error) as exc:
+        raise SheetFetchError(f"Lantmäteriet's FTP server could not list {directory}.") from exc
 
 
 def _download(ftp: ftplib.FTP, remote: str, local: Path) -> None:
     try:
         with open(local, "wb") as file:
             ftp.retrbinary(f"RETR {remote}", file.write)
-    except ftplib.Error as exc:
-        raise SheetError(f"Lantmäteriet's FTP server could not send {remote}.") from exc
+    except (OSError, ftplib.Error) as exc:
+        raise SheetFetchError(f"Lantmäteriet's FTP server could not send {remote}.") from exc
 
 
 # --- Sheet index ---------------------------------------------------------------
@@ -226,10 +270,13 @@ def _indexed_sheets(ftp: ftplib.FTP, root: str, parts: tuple[str, ...]) -> list[
             if not corners or not match:
                 continue
             years = next((value for key, value in record.items() if re.fullmatch(r"\d{4}(-\d{4})?", value)), "")
+            # One scan a sheet (verified live): the edition is the sheet.
             sheets.append(
                 {
                     "id": number,
+                    "sheet": number,
                     "years": years,
+                    "order": [int(years[:4]) if years else 0, 0],
                     "path": f"{directory}/{number}/{match[1]}_{match[2]}_0.tif",
                     "corners": [[round(x, 3), round(y, 3)] for x, y in corners],
                     "bbox": _wgs84_bbox("EPSG:3006", [x for x, _ in corners], [y for _, y in corners]),
@@ -239,8 +286,9 @@ def _indexed_sheets(ftp: ftplib.FTP, root: str, parts: tuple[str, ...]) -> list[
 
 
 def _ekonomiska_sheets(ftp: ftplib.FTP) -> list[dict[str, Any]]:
-    """One sheet per 5 km cell: its oldest edition, the most historical one."""
-    oldest: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+    """Every edition of every 5 km sheet. An edition's id is the sheet's and
+    its year, e.g. 7f1c-1944, or 7f1c-1944-2 for a second print that year."""
+    editions = []
     for block in _names(ftp, EKONOMISKA_ROOT):
         for name in _names(ftp, f"{EKONOMISKA_ROOT}/{block}"):
             match = EKONOMISKA_NAME.match(name)
@@ -250,35 +298,39 @@ def _ekonomiska_sheets(ftp: ftplib.FTP) -> list[dict[str, Any]]:
             sheet_id = f"{number}{block_letter}{digit}{sheet_letter}"
             west = 1_200_000 + 50_000 * (ord(block_letter) - ord("a")) + 5_000 * (ord(sheet_letter) - ord("a"))
             south = 6_050_000 + 50_000 * int(number) + 5_000 * int(digit)
-            order = (int(year), int(extra[1:]) if extra else 0)
-            sheet = {
-                "id": sheet_id,
-                "years": f"19{year}",
-                "path": f"{EKONOMISKA_ROOT}/{block}/{name}",
-                "bbox": _wgs84_bbox("EPSG:3021", [west, west + 5_000], [south, south + 5_000]),
-            }
-            if sheet_id not in oldest or order < oldest[sheet_id][0]:
-                oldest[sheet_id] = (order, sheet)
-    return [sheet for _, sheet in oldest.values()]
+            editions.append(
+                {
+                    "id": f"{sheet_id}-19{year}{extra or ''}",
+                    "sheet": sheet_id,
+                    "years": f"19{year}",
+                    "order": [1900 + int(year), int(extra[1:]) if extra else 0],
+                    "path": f"{EKONOMISKA_ROOT}/{block}/{name}",
+                    "bbox": _wgs84_bbox("EPSG:3021", [west, west + 5_000], [south, south + 5_000]),
+                }
+            )
+    return editions
 
 
 def refresh_index() -> dict[str, int]:
-    """Read every series' sheets from the FTP server and store the index."""
+    """Read every series' editions from the FTP server and store the index."""
     ftp = _ftp()
     try:
-        index = {
+        index: dict[str, Any] = {
             HARAD: _indexed_sheets(ftp, HARAD_ROOT, HARAD_PARTS),
             EKONOMISKA: _ekonomiska_sheets(ftp),
             GENERALSTAB: _indexed_sheets(ftp, GENERALSTAB_ROOT, GENERALSTAB_PARTS),
         }
     finally:
         ftp.close()
+    for editions in index.values():
+        editions.sort(key=lambda edition: (edition["sheet"], edition["order"]))
+    index["version"] = INDEX_VERSION
     path = _index_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".index-{uuid.uuid4().hex}.json")
     temporary.write_text(json.dumps(index), "utf-8")
     os.replace(temporary, path)
-    return {series: len(sheets) for series, sheets in index.items()}
+    return {series: len(index[series]) for series in SERIES}
 
 
 def _index() -> dict[str, list[dict[str, Any]]]:
@@ -290,20 +342,45 @@ def _index() -> dict[str, list[dict[str, Any]]]:
     with _INDEX_LOCK:
         if INDEX_MEMORY.get("modified") != modified:
             INDEX_MEMORY.update(modified=modified, index=json.loads(path.read_text("utf-8")))
-        return INDEX_MEMORY["index"]
+        index = INDEX_MEMORY["index"]
+    if index.get("version") != INDEX_VERSION or any(series not in index for series in SERIES):
+        # An index of an older layout (one edition a sheet): read it again.
+        raise SheetIndexNotReadyError("The sheet index has an old layout; it is read again by a background task.")
+    return index
 
 
-def _sheets_in(series: str, bbox: tuple[float, float, float, float]) -> list[dict[str, Any]]:
+def _editions_in(series: str, bbox: tuple[float, float, float, float]) -> list[dict[str, Any]]:
+    """Every edition of every sheet that overlaps the WGS 84 box."""
     west, south, east, north = bbox
-    index = _index()
-    if series not in index:
-        # An index read before the series was added: read it again.
-        raise SheetIndexNotReadyError(f"The sheet index has no {series} yet; it is read by a background task.")
     return [
-        sheet
-        for sheet in index[series]
-        if sheet["bbox"][0] < east and sheet["bbox"][2] > west and sheet["bbox"][1] < north and sheet["bbox"][3] > south
+        edition
+        for edition in _index()[series]
+        if edition["bbox"][0] < east and edition["bbox"][2] > west and edition["bbox"][1] < north and edition["bbox"][3] > south
     ]
+
+
+def _chosen(editions: list[dict[str, Any]], year: int | None) -> list[dict[str, Any]]:
+    """Per sheet the newest edition not after the year, else its oldest; the
+    oldest without a year. The index keeps a sheet's editions oldest first."""
+    by_sheet: dict[str, list[dict[str, Any]]] = {}
+    for edition in editions:
+        by_sheet.setdefault(edition["sheet"], []).append(edition)
+    chosen = []
+    for sheet_editions in by_sheet.values():
+        earlier = [e for e in sheet_editions if year is not None and e["order"][0] <= year]
+        chosen.append(earlier[-1] if earlier else sheet_editions[0])
+    return chosen
+
+
+def _edition(series: str, edition_id: str) -> dict[str, Any]:
+    """An edition by its id; a bare sheet id, as tasks queued before the
+    editions were kept carry it, means the sheet's oldest edition."""
+    editions = _index().get(series, [])
+    found = next((e for e in editions if e["id"] == edition_id), None)
+    found = found or next((e for e in editions if e["sheet"] == edition_id), None)
+    if found is None:
+        raise SheetError(f"No sheet {edition_id} in {series}.")
+    return found
 
 
 # --- Preparing a sheet -------------------------------------------------------------
@@ -524,18 +601,13 @@ def _write_copy(source_path: Path, target: Path, series: str, sheet: dict[str, A
                 copy.build_overviews([2, 4, 8, 16, 32], Resampling.average)
 
 
-def prepare_sheet(series: str, sheet_id: str) -> bool:
-    """Fetch one sheet and store its tiled copy. False when it was already there."""
-    target = sheet_path(series, sheet_id)
-    if target.exists():
-        return False
-    sheet = next((s for s in _index().get(series, []) if s["id"] == sheet_id), None)
-    if sheet is None:
-        raise SheetError(f"No sheet {sheet_id} in {series}.")
+def _fetch_copy(series: str, edition: dict[str, Any]) -> None:
+    """Fetch the edition's scan from the FTP server and store its tiled copy."""
+    target = sheet_path(series, edition["id"])
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
         folder = Path(temporary)
-        remote = sheet["path"]
+        remote = edition["path"]
         local = folder / remote.rsplit("/", 1)[1]
         ftp = _ftp()
         try:
@@ -551,50 +623,17 @@ def prepare_sheet(series: str, sheet_id: str) -> bool:
         finally:
             ftp.close()
         partial = folder / "copy.tif"
-        try:
-            _write_copy(local, partial, series, sheet)
-        except SheetError:
-            _failed_path(series, sheet_id).write_text("", "utf-8")
-            raise
+        _write_copy(local, partial, series, edition)
         os.replace(partial, target)
-    return True
 
 
-# --- Views ---------------------------------------------------------------------
-
-
-def view_status(series: str, bbox: tuple[float, float, float, float]) -> dict[str, Any]:
-    """How many of the view's sheets are ready, and the missing ones queued
-    for preparation (each sheet at most once an hour)."""
-    from origo.tasks import build_historical_sheet_index, prepare_historical_sheet
-
-    if series not in SERIES:
-        raise SheetError(f"Unknown series {series}.")
-    cache = caches["geodata"]
-    try:
-        sheets = _sheets_in(series, bbox)
-    except SheetIndexNotReadyError:
-        # A new volume has no index yet: read it now, once an hour at most,
-        # rather than wait for the monthly refresh.
-        if cache.add("kartblad:index-queued", True, timeout=QUEUED_SECONDS):
-            build_historical_sheet_index.enqueue()
-        raise
-    ready = [s for s in sheets if sheet_path(series, s["id"]).exists()]
-    failed = [s for s in sheets if _failed_path(series, s["id"]).exists()]
-    missing = [s for s in sheets if s not in ready and s not in failed]
-    if len(missing) > MAX_SHEETS_IN_VIEW:
-        raise ExternalServiceTooLargeError(f"The view holds {len(missing)} sheets that are not ready.")
-    for sheet in missing:
-        if cache.add(f"kartblad:queued:{series}:{sheet['id']}", True, timeout=QUEUED_SECONDS):
-            prepare_historical_sheet.enqueue(series, sheet["id"])
-    years = sorted({s["years"] for s in sheets if s["years"]})
-    return {
-        "total": len(sheets),
-        "ready": len(ready),
-        "failed": len(failed),
-        "preparing": len(missing),
-        "years": years,
-    }
+def _tile_of(lon: float, lat: float, z: int) -> tuple[int, int]:
+    """The tile (x, y) at zoom z that holds a WGS 84 point."""
+    n = 2**z
+    lat = max(min(lat, 85.0511), -85.0511)
+    x = int((lon + 180) / 360 * n)
+    y = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
+    return min(max(x, 0), n - 1), min(max(y, 0), n - 1)
 
 
 def _tile_bounds(z: int, x: int, y: int) -> tuple[float, float, float, float]:
@@ -604,9 +643,193 @@ def _tile_bounds(z: int, x: int, y: int) -> tuple[float, float, float, float]:
     return west, north - size, west + size, north
 
 
-def _tile_lonlat(z: int, x: int, y: int) -> tuple[float, float, float, float]:
-    import math
+def _encode(pixels: Any) -> bytes:
+    """RGBA pixels (4 × TILE_SIZE × TILE_SIZE) as a WebP image. GDAL writes
+    WebP only as a copy of another dataset, so the pixels go through an
+    in-memory GeoTIFF."""
+    import warnings
 
+    import rasterio.shutil
+    from rasterio.errors import NotGeoreferencedWarning
+    from rasterio.io import MemoryFile
+
+    with warnings.catch_warnings():
+        # A tile is a bare image: its place is its address.
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with MemoryFile() as memory, MemoryFile(ext=".webp") as out:
+            with memory.open(driver="GTiff", width=TILE_SIZE, height=TILE_SIZE, count=4, dtype="uint8") as dataset:
+                dataset.write(pixels)
+                rasterio.shutil.copy(dataset, out.name, driver="WEBP", QUALITY=WEBP_QUALITY)
+            return out.read()
+
+
+def _decode(data: bytes) -> Any:
+    import warnings
+
+    from rasterio.errors import NotGeoreferencedWarning
+    from rasterio.io import MemoryFile
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NotGeoreferencedWarning)
+        with MemoryFile(data) as memory, memory.open() as dataset:
+            return dataset.read()
+
+
+def _write_tiles(series: str, edition: dict[str, Any]) -> int:
+    """Cut the edition's copy into tiles and store them; returns how many.
+    Tiles the sheet does not reach are not stored. The folder is written
+    under another name and renamed when whole, with "done" in it."""
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_bounds
+    from rasterio.vrt import WarpedVRT
+
+    folder = _tiles_dir(series, edition["id"])
+    partial = folder.with_name(f".{folder.name}-{uuid.uuid4().hex}")
+    west, south, east, north = edition["bbox"]
+    count = 0
+    try:
+        with rasterio.open(sheet_path(series, edition["id"])) as source:
+            for z in range(MIN_ZOOM, MAX_ZOOM[series] + 1):
+                left, top = _tile_of(west, north, z)
+                right, bottom = _tile_of(east, south, z)
+                for x in range(left, right + 1):
+                    for y in range(top, bottom + 1):
+                        with WarpedVRT(
+                            source,
+                            crs="EPSG:3857",
+                            transform=from_bounds(*_tile_bounds(z, x, y), TILE_SIZE, TILE_SIZE),
+                            width=TILE_SIZE,
+                            height=TILE_SIZE,
+                            resampling=Resampling.bilinear,
+                            add_alpha=True,
+                        ) as warped:
+                            pixels = warped.read()
+                        if not pixels[3].any():
+                            continue
+                        path = partial / str(z) / str(x) / f"{y}.webp"
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(_encode(pixels))
+                        count += 1
+        partial.mkdir(parents=True, exist_ok=True)
+        (partial / "done").write_text(str(count), "utf-8")
+        if folder.exists():
+            shutil.rmtree(folder)
+        os.replace(partial, folder)
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+    return count
+
+
+def prepare_sheet(series: str, edition_id: str) -> bool:
+    """Store one edition's copy and its tiles. False when they were already
+    there. The scan is fetched only when no copy is stored: a copy kept
+    before the editions were (named by the sheet alone, the oldest edition)
+    is taken over. An edition that cannot be read is marked failed and not
+    tried again; a failed fetch is tried again at the next preload."""
+    edition = _edition(series, edition_id)
+    key = _queued_key(series, edition["id"])
+    try:
+        if is_ready(series, edition["id"]):
+            return False
+        copy = sheet_path(series, edition["id"])
+        legacy = sheet_path(series, edition["sheet"])
+        oldest = _index()[series]
+        oldest = next(e for e in oldest if e["sheet"] == edition["sheet"])
+        if not copy.exists() and legacy != copy and legacy.exists() and oldest["id"] == edition["id"]:
+            os.replace(legacy, copy)
+        try:
+            if not copy.exists():
+                _fetch_copy(series, edition)
+            _write_tiles(series, edition)
+        except SheetFetchError:
+            raise
+        except Exception as exc:
+            path = _failed_path(series, edition["id"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{type(exc).__name__}: {exc}", "utf-8")
+            raise
+        return True
+    finally:
+        caches["geodata"].delete(key)
+
+
+def _area_around(lon: float, lat: float, metres: float) -> tuple[float, float, float, float]:
+    dlat = metres / 111_320
+    dlon = metres / (111_320 * max(math.cos(math.radians(lat)), 0.01))
+    return lon - dlon, lat - dlat, lon + dlon, lat + dlat
+
+
+def preload_around(lon: float, lat: float) -> dict[str, int]:
+    """Queue every edition of every series around a point that is neither
+    stored, failed nor already queued. Returns how many were queued per
+    series. Builds the index first when there is none; while another task
+    builds it, raises SheetIndexNotReadyError (the task tries again later)."""
+    from origo.tasks import prepare_historical_sheet
+
+    cache = caches["geodata"]
+    try:
+        _index()
+    except SheetIndexNotReadyError:
+        if not cache.add("kartblad:index-building", True, timeout=INDEX_QUEUED_SECONDS):
+            raise
+        try:
+            refresh_index()
+        finally:
+            cache.delete("kartblad:index-building")
+    radius = float(_config().get("PRELOAD_RADIUS_METRES", 10_000))
+    area = _area_around(lon, lat, radius)
+    queued = {}
+    for series in SERIES:
+        count = 0
+        for edition in _editions_in(series, area):
+            if is_ready(series, edition["id"]) or _failed_path(series, edition["id"]).exists():
+                continue
+            if cache.add(_queued_key(series, edition["id"]), True, timeout=QUEUED_SECONDS):
+                prepare_historical_sheet.enqueue(series, edition["id"])
+                count += 1
+        queued[series] = count
+    return queued
+
+
+# --- Views ---------------------------------------------------------------------
+
+
+def view_status(series: str, bbox: tuple[float, float, float, float], year: int | None) -> dict[str, Any]:
+    """The state of the editions the view shows for the year: stored,
+    failed, being prepared, or not preloaded here. Queues nothing but the
+    index, when there is none (once an hour at most). years: the years of
+    every edition in the view, to choose from."""
+    from origo.tasks import build_historical_sheet_index
+
+    if series not in SERIES:
+        raise SheetError(f"Unknown series {series}.")
+    cache = caches["geodata"]
+    try:
+        editions = _editions_in(series, bbox)
+    except SheetIndexNotReadyError:
+        if cache.add("kartblad:index-queued", True, timeout=INDEX_QUEUED_SECONDS):
+            build_historical_sheet_index.enqueue()
+        raise
+    shown = _chosen(editions, year)
+    counts = {"ready": 0, "failed": 0, "preparing": 0, "not_preloaded": 0}
+    for edition in shown:
+        if is_ready(series, edition["id"]):
+            counts["ready"] += 1
+        elif _failed_path(series, edition["id"]).exists():
+            counts["failed"] += 1
+        elif cache.get(_queued_key(series, edition["id"])):
+            counts["preparing"] += 1
+        else:
+            counts["not_preloaded"] += 1
+    return {
+        "total": len(shown),
+        **counts,
+        "years": sorted({e["order"][0] for e in editions if e["order"][0]}),
+    }
+
+
+def _tile_lonlat(z: int, x: int, y: int) -> tuple[float, float, float, float]:
     n = 2**z
 
     def lat(row: int) -> float:
@@ -615,47 +838,47 @@ def _tile_lonlat(z: int, x: int, y: int) -> tuple[float, float, float, float]:
     return x / n * 360 - 180, lat(y + 1), (x + 1) / n * 360 - 180, lat(y)
 
 
-def tile(series: str, z: int, x: int, y: int) -> tuple[bytes, bool] | None:
-    """A transparent PNG with the series' prepared sheets in the tile, and
-    whether every sheet the tile touches was ready (never while the index is
-    not read). None for an unknown series or a zoom outside the range."""
-    import numpy
-    import rasterio
-    from rasterio.enums import Resampling
-    from rasterio.io import MemoryFile
-    from rasterio.transform import from_bounds
-    from rasterio.vrt import WarpedVRT
+_EMPTY: dict[str, bytes] = {}
 
-    if series not in SERIES or not MIN_ZOOM <= z <= MAX_ZOOM or not (0 <= x < 2**z and 0 <= y < 2**z):
+
+def _empty() -> bytes:
+    if "tile" not in _EMPTY:
+        import numpy
+
+        _EMPTY["tile"] = _encode(numpy.zeros((4, TILE_SIZE, TILE_SIZE), dtype="uint8"))
+    return _EMPTY["tile"]
+
+
+def tile(series: str, year: int | None, z: int, x: int, y: int) -> tuple[bytes, bool] | None:
+    """A WebP tile of the series as it was in the year, read from the stored
+    tiles of the editions it shows, and whether all of them were stored or
+    failed (so the tile will not change). One edition's tile is sent as it is
+    stored; where sheets meet, their tiles are laid over each other. None
+    for an unknown series or a zoom outside the range."""
+    if series not in SERIES or not MIN_ZOOM <= z <= MAX_ZOOM[series] or not (0 <= x < 2**z and 0 <= y < 2**z):
         return None
-    # Until the background task has read the index nothing is known about the
-    # tile: it is drawn empty and not cached, and the view's status says why.
+    # Until the index is read nothing is known about the tile: it is sent
+    # empty and not cached, and the view's status says why.
     try:
-        sheets = _sheets_in(series, _tile_lonlat(z, x, y))
-        complete = True
+        shown = _chosen(_editions_in(series, _tile_lonlat(z, x, y)), year)
     except SheetIndexNotReadyError:
-        sheets = []
-        complete = False
-    canvas = numpy.zeros((4, TILE_SIZE, TILE_SIZE), dtype="uint8")
-    transform = from_bounds(*_tile_bounds(z, x, y), TILE_SIZE, TILE_SIZE)
-    for sheet in sheets:
-        path = sheet_path(series, sheet["id"])
-        if not path.exists():
-            complete = complete and _failed_path(series, sheet["id"]).exists()
+        return _empty(), False
+    complete = True
+    stored = []
+    for edition in shown:
+        if not is_ready(series, edition["id"]):
+            complete = complete and _failed_path(series, edition["id"]).exists()
             continue
-        with rasterio.open(path) as source, WarpedVRT(
-            source,
-            crs="EPSG:3857",
-            transform=transform,
-            width=TILE_SIZE,
-            height=TILE_SIZE,
-            resampling=Resampling.bilinear,
-            add_alpha=True,
-        ) as warped:
-            pixels = warped.read()
+        path = _tiles_dir(series, edition["id"]) / str(z) / str(x) / f"{y}.webp"
+        if path.exists():
+            stored.append(path)
+    if not stored:
+        return _empty(), complete
+    if len(stored) == 1:
+        return stored[0].read_bytes(), complete
+    canvas = _decode(stored[0].read_bytes())
+    for path in stored[1:]:
+        pixels = _decode(path.read_bytes())
         inside = pixels[3] > 0
         canvas[:, inside] = pixels[:, inside]
-    with MemoryFile() as memory:
-        with memory.open(driver="PNG", width=TILE_SIZE, height=TILE_SIZE, count=4, dtype="uint8") as png:
-            png.write(canvas)
-        return memory.read(), complete
+    return _encode(canvas), complete

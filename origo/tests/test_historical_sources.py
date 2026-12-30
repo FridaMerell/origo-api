@@ -1,10 +1,15 @@
+import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
 from unittest import mock
 
+import numpy
 from django.core.cache import caches
 from django.test import SimpleTestCase, override_settings
 
 from origo.services import isof, ksamsok, kyrkor, lantmateriet_kartblad, lantmateriet_ortofoto, raa_lamningar, riksarkivet, runor, wikidata
-from origo.services.errors import ExternalServiceTooLargeError
 
 LOCMEM = {
     "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "t-default"},
@@ -587,7 +592,7 @@ class FakeFtp:
 
 
 class HistoricalSheetIndexTests(SimpleTestCase):
-    def test_an_ekonomisk_sheet_is_placed_by_its_name_and_its_oldest_edition_kept(self):
+    def test_every_edition_of_an_ekonomisk_sheet_is_kept_and_placed_by_its_name(self):
         ftp = FakeFtp({
             "/Ekonomiska_kartan": ["7f"],
             "/Ekonomiska_kartan/7f": [
@@ -595,16 +600,31 @@ class HistoricalSheetIndexTests(SimpleTestCase):
                 "133_7f1c44-2_0_b2.tif", "133_7f1c44_0_b2.tif", "133_7f2d60_0.tiff",
             ],
         })
-        sheets = lantmateriet_kartblad._ekonomiska_sheets(ftp)
+        editions = sorted(lantmateriet_kartblad._ekonomiska_sheets(ftp), key=lambda e: e["order"])
 
-        self.assertEqual([(s["id"], s["years"]) for s in sheets], [("7f1c", "1944")])
-        self.assertEqual(sheets[0]["path"], "/Ekonomiska_kartan/7f/133_7f1c44_0_b2.tif")
+        self.assertEqual(
+            [(e["id"], e["sheet"], e["years"]) for e in editions],
+            [("7f1c-1944", "7f1c", "1944"), ("7f1c-1944-2", "7f1c", "1944"), ("7f1c-1950", "7f1c", "1950"), ("7f1c-1975", "7f1c", "1975")],
+        )
+        self.assertEqual(editions[0]["path"], "/Ekonomiska_kartan/7f/133_7f1c44_0_b2.tif")
         # Its .tfw (verified live): west edge E 1 460 000, north edge N 6 410 000 in RT90.
         from rasterio.warp import transform_bounds
 
         expected = transform_bounds("EPSG:3021", "EPSG:4326", 1_460_000, 6_405_000, 1_465_000, 6_410_000)
-        for got, want in zip(sheets[0]["bbox"], expected):
+        for got, want in zip(editions[0]["bbox"], expected):
             self.assertAlmostEqual(got, want, places=5)
+
+    def test_a_sheet_shows_its_newest_edition_not_after_the_year_else_its_oldest(self):
+        editions = [
+            {"id": "a-1944", "sheet": "a", "order": [1944, 0]},
+            {"id": "a-1950", "sheet": "a", "order": [1950, 0]},
+            {"id": "a-1975", "sheet": "a", "order": [1975, 0]},
+            {"id": "b-1960", "sheet": "b", "order": [1960, 0]},
+        ]
+        chosen = lambda year: sorted(e["id"] for e in lantmateriet_kartblad._chosen(editions, year))
+        self.assertEqual(chosen(None), ["a-1944", "b-1960"])
+        self.assertEqual(chosen(1955), ["a-1950", "b-1960"])
+        self.assertEqual(chosen(1980), ["a-1975", "b-1960"])
 
     def test_corners_of_a_rotated_sheet_come_in_map_order(self):
         # Sheet J112-61-20 as the index stores it.
@@ -668,55 +688,89 @@ class GeneralstabFrameTests(SimpleTestCase):
 class HistoricalSheetStatusTests(SimpleTestCase):
     def setUp(self):
         caches["geodata"].clear()
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.settings = override_settings(LANTMATERIET_HISTORICAL_SHEETS={"FTP_HOST": "ftp.example", "ROOT": str(self.root), "PRELOAD_RADIUS_METRES": 1000})
+        self.settings.enable()
+        self.addCleanup(self.settings.disable)
+        lantmateriet_kartblad.INDEX_MEMORY.clear()
         self.index = {
+            "version": lantmateriet_kartblad.INDEX_VERSION,
             "ekonomiska": [
-                {"id": f"7f{n}a", "years": "1950", "path": "", "bbox": [17.0 + n / 100, 60.0, 17.01 + n / 100, 60.01]}
+                {"id": f"7f{n}a-1950", "sheet": f"7f{n}a", "years": "1950", "order": [1950, 0], "path": "", "bbox": [17.0 + n / 100, 60.0, 17.01 + n / 100, 60.01]}
                 for n in range(20)
             ],
             "haradsekonomiska": [],
+            "generalstabskartan": [],
         }
+        (self.root / "index.json").write_text(json.dumps(self.index), "utf-8")
 
-    def _status(self, bbox, ready=()):
-        with mock.patch.object(lantmateriet_kartblad, "_index", return_value=self.index), \
-             mock.patch.object(lantmateriet_kartblad, "sheet_path", side_effect=lambda s, i: mock.Mock(exists=lambda: i in ready)), \
-             mock.patch.object(lantmateriet_kartblad, "_failed_path", return_value=mock.Mock(exists=lambda: False)), \
-             mock.patch("origo.tasks.prepare_historical_sheet") as task:
-            return lantmateriet_kartblad.view_status("ekonomiska", bbox), task
+    def _store(self, edition_id, tiles=()):
+        folder = lantmateriet_kartblad._tiles_dir("ekonomiska", edition_id)
+        folder.mkdir(parents=True)
+        for (z, x, y), data in tiles:
+            (folder / str(z) / str(x)).mkdir(parents=True, exist_ok=True)
+            (folder / str(z) / str(x) / f"{y}.webp").write_bytes(data)
+        (folder / "done").write_text("", "utf-8")
 
     def test_a_tile_before_the_index_is_read_is_empty_and_not_complete(self):
-        not_ready = lantmateriet_kartblad.SheetIndexNotReadyError("not yet")
-        with mock.patch.object(lantmateriet_kartblad, "_index", side_effect=not_ready):
-            data, complete = lantmateriet_kartblad.tile("haradsekonomiska", 15, 17881, 10108)
-        self.assertTrue(data.startswith(b"\x89PNG"))
+        (self.root / "index.json").unlink()
+        data, complete = lantmateriet_kartblad.tile("haradsekonomiska", None, 15, 17881, 10108)
+        self.assertEqual(data[8:12], b"WEBP")
         self.assertFalse(complete)
 
     def test_a_missing_index_is_read_at_once_but_queued_once_an_hour(self):
-        not_ready = lantmateriet_kartblad.SheetIndexNotReadyError("not yet")
-        with mock.patch.object(lantmateriet_kartblad, "_index", side_effect=not_ready), \
-             mock.patch("origo.tasks.build_historical_sheet_index") as build:
+        (self.root / "index.json").unlink()
+        with mock.patch("origo.tasks.build_historical_sheet_index") as build:
             for _ in range(2):
                 with self.assertRaises(lantmateriet_kartblad.SheetIndexNotReadyError):
-                    lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01))
+                    lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01), None)
         build.enqueue.assert_called_once_with()
 
-    def test_an_index_without_the_series_is_read_again(self):
-        with mock.patch.object(lantmateriet_kartblad, "_index", return_value=self.index), \
-             mock.patch("origo.tasks.build_historical_sheet_index") as build:
+    def test_an_index_of_the_old_layout_is_read_again(self):
+        del self.index["version"]
+        (self.root / "index.json").write_text(json.dumps(self.index), "utf-8")
+        os.utime(self.root / "index.json", (1, 1))
+        with mock.patch("origo.tasks.build_historical_sheet_index") as build:
             with self.assertRaises(lantmateriet_kartblad.SheetIndexNotReadyError):
-                lantmateriet_kartblad.view_status("generalstabskartan", (17.0, 60.0, 17.025, 60.01))
+                lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01), None)
         build.enqueue.assert_called_once_with()
 
-    def test_missing_sheets_are_queued_once(self):
-        status, task = self._status((17.0, 60.0, 17.025, 60.01), ready={"7f0a"})
-        self.assertEqual((status["total"], status["ready"], status["preparing"]), (3, 1, 2))
-        self.assertEqual(sorted(call.args for call in task.enqueue.call_args_list), [("ekonomiska", "7f1a"), ("ekonomiska", "7f2a")])
+    def test_the_status_queues_nothing_and_tells_stored_from_not_preloaded(self):
+        self._store("7f0a-1950")
+        caches["geodata"].set(lantmateriet_kartblad._queued_key("ekonomiska", "7f1a-1950"), True)
+        with mock.patch("origo.tasks.prepare_historical_sheet") as task:
+            status = lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01), None)
+        task.enqueue.assert_not_called()
+        self.assertEqual(
+            {k: status[k] for k in ("total", "ready", "preparing", "not_preloaded", "failed")},
+            {"total": 3, "ready": 1, "preparing": 1, "not_preloaded": 1, "failed": 0},
+        )
+        self.assertEqual(status["years"], [1950])
 
-        _, again = self._status((17.0, 60.0, 17.025, 60.01), ready={"7f0a"})
-        again.enqueue.assert_not_called()
+    def test_the_preload_queues_what_is_missing_once(self):
+        self._store("7f0a-1950")
+        with mock.patch("origo.tasks.prepare_historical_sheet") as task:
+            lantmateriet_kartblad.preload_around(17.005, 60.005)
+            lantmateriet_kartblad.preload_around(17.005, 60.005)
+        queued = sorted(call.args for call in task.enqueue.call_args_list)
+        self.assertNotIn(("ekonomiska", "7f0a-1950"), queued)
+        self.assertEqual(len(queued), len(set(queued)))
+        self.assertIn(("ekonomiska", "7f1a-1950"), queued)
 
-    def test_a_view_with_too_many_missing_sheets_is_refused(self):
-        with self.assertRaises(ExternalServiceTooLargeError):
-            self._status((16.9, 59.9, 17.5, 60.1))
+    def test_a_stored_tile_is_sent_as_it_is_and_is_complete(self):
+        z, x, y = 15, *lantmateriet_kartblad._tile_of(17.005, 60.005, 15)
+        stored = lantmateriet_kartblad._encode(numpy.full((4, 512, 512), 200, dtype="uint8"))
+        for n in range(20):
+            self._store(f"7f{n}a-1950", [((z, x, y), stored)] if n == 0 else [])
+        data, complete = lantmateriet_kartblad.tile("ekonomiska", None, z, x, y)
+        self.assertEqual(data, stored)
+        self.assertTrue(complete)
+
+    def test_a_tile_waiting_for_a_sheet_is_not_complete(self):
+        z, x, y = 15, *lantmateriet_kartblad._tile_of(17.005, 60.005, 15)
+        _, complete = lantmateriet_kartblad.tile("ekonomiska", None, z, x, y)
+        self.assertFalse(complete)
 
 
 ISOF = {"PLACE_NAME_URL": "https://names.example/v1", "LEGEND_URL": "https://legends.example/api/es"}

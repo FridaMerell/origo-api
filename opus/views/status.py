@@ -9,6 +9,7 @@ from opus.models import Annotation, Edition, LexicalForm, ReadingProgress, TextU
 from opus.access import visible_to_user
 from opus.serializers import ReadingProgressSerializer
 from opus.serializers.lexicon import synonym_payload
+from opus.services.alignment_grid import Grid
 from opus.services.glosses import attach_entry_permissions, entry_detail_prefetches
 
 
@@ -199,16 +200,39 @@ class ReadingView(APIView):
 
 
 class WorkReadingProgressView(APIView):
-    """Replace the current user's reading position for one work."""
+    """Replace the current user's reading position for one work.
+
+    ``position``, eller ``unit`` och ``alignment_set``: stycket som läses, i vilken utgåva som helst.
+    Servern räknar då om det till verkets läsposition.
+    """
 
     permission_classes = [permissions.IsAuthenticated]
 
+    @staticmethod
+    def _position_for_unit(request, work):
+        # alignment.py importerar den här modulen, så importen får inte ligga överst.
+        from .alignment import visible_alignment_sets
+
+        try:
+            unit_id, set_id = int(request.data["unit"]), int(request.data["alignment_set"])
+        except (KeyError, TypeError, ValueError):
+            raise ValidationError({"unit": ["unit and alignment_set must be integers."]})
+        alignment_set = visible_alignment_sets(request.user).filter(pk=set_id, work=work).first()
+        if alignment_set is None:
+            raise ValidationError({"alignment_set": ["The alignment set does not belong to this work."]})
+        position = Grid(alignment_set).position_for_unit(unit_id)
+        if position is None:
+            raise ValidationError({"unit": ["The paragraph is not part of this alignment set."]})
+        return position
+
     def put(self, request, work_id):
         work = get_visible_work_or_404(request.user, work_id)
-        if "position" not in request.data:
+        if "position" not in request.data and "unit" not in request.data:
             raise ValidationError({"position": ["This field is required."]})
 
         payload = request.data.copy()
+        if "position" not in request.data:
+            payload["position"] = self._position_for_unit(request, work)
         payload["work"] = work.pk
         serializer = ReadingProgressSerializer(data=payload, context={"request": request})
         serializer.is_valid(raise_exception=True)

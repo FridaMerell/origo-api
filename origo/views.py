@@ -170,22 +170,35 @@ class HistoricalOrthophotoTileView(APIView):
         return response
 
 
+def _parse_year(request) -> int | None:
+    """?year=: the year a map series is shown as; none means each sheet's
+    oldest edition."""
+    raw = request.query_params.get("year", "")
+    if not raw:
+        return None
+    if not raw.isdigit() or not 1000 <= int(raw) <= 2100:
+        raise ValidationError({"detail": "year must be a four-digit year."})
+    return int(raw)
+
+
 class HistoricalSheetTileView(APIView):
-    """GET one 512 px PNG tile of Häradsekonomiska or Ekonomiska kartan, cut
-    from the sheets that are prepared; transparent where none is."""
+    """GET ?year=: one 512 px WebP tile of a historical map series, read from
+    the tiles stored when its sheets were prepared; transparent where none is.
+    Nothing is fetched or drawn from the scans here."""
 
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "historical-tiles"
 
     def get(self, request, series: str, z: int, x: int, y: int):
+        year = _parse_year(request)
         try:
-            result = lantmateriet_kartblad.tile(series, z, x, y)
+            result = lantmateriet_kartblad.tile(series, year, z, x, y)
         except (ExternalServiceConfigurationError, ExternalServiceError) as exc:
             return _error_response(exc)
         if result is None:
             return Response({"detail": "No such map sheet tile."}, status=status.HTTP_404_NOT_FOUND)
         data, complete = result
-        response = HttpResponse(data, content_type="image/png")
+        response = HttpResponse(data, content_type="image/webp")
         # A tile still waiting for a sheet must be asked for again once the
         # sheet is prepared; a complete one never changes.
         response["Cache-Control"] = "private, max-age=2592000, immutable" if complete else "no-store"
@@ -193,13 +206,14 @@ class HistoricalSheetTileView(APIView):
 
 
 class HistoricalSheetStatusView(_AreaView):
-    """GET ?bbox=...: how many of the view's sheets of a series are ready;
-    the missing ones are queued for preparation."""
+    """GET ?bbox=...&year=: the state of the sheets the view shows of a
+    series. Queues nothing: the sheets are preloaded around the houses."""
 
     def get(self, request, series: str):
         bbox = _parse_bbox(request)
+        year = _parse_year(request)
         try:
-            body = lantmateriet_kartblad.view_status(series, bbox)
+            body = lantmateriet_kartblad.view_status(series, bbox, year)
         except lantmateriet_kartblad.SheetIndexNotReadyError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         except (ExternalServiceConfigurationError, ExternalServiceError) as exc:

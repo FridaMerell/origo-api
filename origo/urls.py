@@ -69,7 +69,7 @@ urlpatterns = [
         name='historical-sheet-status',
     ),
     path(
-        'api/historical-maps/series/<slug:series>/<int:z>/<int:x>/<int:y>.png',
+        'api/historical-maps/series/<slug:series>/<int:z>/<int:x>/<int:y>.webp',
         HistoricalSheetTileView.as_view(),
         name='historical-sheet-tile',
     ),

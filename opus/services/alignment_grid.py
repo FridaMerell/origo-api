@@ -92,10 +92,18 @@ class Column:
 class Grid:
     """All columns of one alignment set."""
 
-    def __init__(self, alignment_set):
+    def __init__(self, alignment_set, edition_id=None):
+        """Med ``edition_id`` bara den utgåvans kolumn, som löpande text: inga luckor eller sammanslagna
+        celler. Hör utgåvan inte till setet blir rutnätet tomt. Ett sådant rutnät är bara för läsning.
+        """
+
         self.alignment_set = alignment_set
-        versions = list(AlignmentVersion.objects.filter(alignment_set=alignment_set).order_by("display_order", "id"))
-        gaps = list(AlignmentGap.objects.filter(alignment_version__alignment_set=alignment_set))
+        version_queryset = AlignmentVersion.objects.filter(alignment_set=alignment_set).order_by("display_order", "id")
+        if edition_id is not None:
+            self.columns = [Column(version, [], []) for version in version_queryset.filter(text_version_id=edition_id)]
+            return
+        versions = list(version_queryset)
+        gaps =list(AlignmentGap.objects.filter(alignment_version__alignment_set=alignment_set))
         spans = list(AlignmentSpan.objects.filter(alignment_version__alignment_set=alignment_set))
         self.columns = [
             Column(
@@ -164,6 +172,44 @@ class Grid:
             return self._resolve_group([(version_id, unit_id)])[0][2]
         except GridError:
             return None
+
+    def _edition_column(self, edition_id):
+        return next((column for column in self.columns if column.version.text_version_id == edition_id), None)
+
+    @staticmethod
+    def _index_near_row(column, row):
+        """Stycket på raden i kolumnen; i en lucka det närmast ovanför, annars kolumnens första."""
+
+        for cell in reversed(column.cells[: row + 1]):
+            if cell[0] == TEXT:
+                return cell[1]
+        return 0 if column.paragraph_ids else None
+
+    def unit_at_position(self, edition_id, position):
+        """Stycket i en utgåva vid verkets läsposition, eller ``None`` om positionen inte finns."""
+
+        column, row = self._edition_column(edition_id), self.row_at_position(position)
+        if column is None or row is None:
+            return None
+        if column is self.columns[0]:
+            return column.paragraph_ids[bisect_left(column.paragraph_positions, position)]
+        index = self._index_near_row(column, row)
+        return None if index is None else column.paragraph_ids[index]
+
+    def position_for_unit(self, unit_id):
+        """Verkets läsposition (den första utgåvans numrering) för ett stycke i vilken utgåva som helst.
+
+        Raderna avgör vad som motsvarar vad. ``None`` om stycket inte finns i rutnätet.
+        """
+
+        column = next((column for column in self.columns if unit_id in column.index_of), None)
+        if column is None:
+            return None
+        index = column.index_of[unit_id]
+        reference = self.columns[0]
+        if column is not reference:
+            index = self._index_near_row(reference, column.cell_of[index][1])
+        return None if index is None else reference.paragraph_positions[index]
 
     def column(self, version_id):
         for column in self.columns:

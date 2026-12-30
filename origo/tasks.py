@@ -11,6 +11,8 @@ logger = logging.getLogger(__name__)
 # Lantmäteriet adds no sheets to these closed series; a monthly read only
 # picks up a changed file layout.
 SHEET_INDEX_REFRESH_INTERVAL = timedelta(days=30)
+# Reading the index lists every folder on the FTP server: a few minutes.
+INDEX_WAIT = timedelta(minutes=15)
 
 
 @task()
@@ -31,8 +33,8 @@ def refresh_historical_sheet_index():
 @task()
 def build_historical_sheet_index():
     """Read the sheet index once. Event-driven: enqueued by the map when the
-    index is missing, e.g. on a new storage volume, so that it does not wait
-    for the monthly chain above, which keeps it current."""
+    index is missing or of an old layout, e.g. on a new storage volume, so
+    that it does not wait for the monthly chain above, which keeps it current."""
     from origo.services import lantmateriet_kartblad
 
     counts = lantmateriet_kartblad.refresh_index()
@@ -40,10 +42,27 @@ def build_historical_sheet_index():
 
 
 @task()
-def prepare_historical_sheet(series: str, sheet_id: str):
-    """Fetch one historical map sheet and store its tiled copy. Event-driven:
-    enqueued by the map when a view needs the sheet."""
+def prepare_historical_sheet(series: str, edition_id: str):
+    """Store one edition of a historical map sheet: its copy (fetched only
+    when none is stored) and its tiles. Event-driven: enqueued by
+    ``preload_historical_sheets``."""
     from origo.services import lantmateriet_kartblad
 
-    if lantmateriet_kartblad.prepare_sheet(series, sheet_id):
-        logger.info("prepare_historical_sheet: %s %s", series, sheet_id)
+    if lantmateriet_kartblad.prepare_sheet(series, edition_id):
+        logger.info("prepare_historical_sheet: %s %s", series, edition_id)
+
+
+@task()
+def preload_historical_sheets(lon: float, lat: float):
+    """Queue the historical map sheets around one point that are not stored
+    yet. Event-driven: enqueued when a house is saved, and by the daily
+    preload of every house."""
+    from origo.services import lantmateriet_kartblad
+
+    try:
+        queued = lantmateriet_kartblad.preload_around(lon, lat)
+    except lantmateriet_kartblad.SheetIndexNotReadyError:
+        # Another task is reading the index: try again when it should be done.
+        preload_historical_sheets.using(run_after=timezone.now() + INDEX_WAIT).enqueue(lon, lat)
+        return
+    logger.info("preload_historical_sheets: %s,%s %s", lon, lat, queued)

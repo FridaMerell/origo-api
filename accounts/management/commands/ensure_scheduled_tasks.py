@@ -17,6 +17,7 @@ from tempus.tasks import (
     notify_followed_species_season_start,
     purge_birdnet_detections,
 )
+from verso.tasks import preload_house_map_sheets
 
 
 ACTIVE_STATUSES = ("READY", "RUNNING")
@@ -57,3 +58,6 @@ class Command(BaseCommand):
         self._ensure(purge_birdnet_detections)
         # Runs at once: the historical map sheets are found through its index.
         self._ensure(refresh_historical_sheet_index)
+        # Runs at once: the map sheets around every house are prepared
+        # before anyone looks at the map, then once a day.
+        self._ensure(preload_house_map_sheets)
