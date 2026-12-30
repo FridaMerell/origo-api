@@ -18,6 +18,15 @@ class SiggePhotoSerializer(serializers.ModelSerializer):
     def get_uploaded_by_name(self, obj):
         return obj.uploaded_by.first_name or obj.uploaded_by.username
 
+    def to_representation(self, instance):
+        # Bilderna går att se utan inloggning, men vem som lagt in dem visas bara för inloggade.
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        if request is None or not request.user.is_authenticated:
+            data.pop("uploaded_by")
+            data.pop("uploaded_by_name")
+        return data
+
     def validate(self, attrs):
         # Only paths the shared upload route puts in Sigishund's folder.
         for field in ("path", "thumbnail_path"):
