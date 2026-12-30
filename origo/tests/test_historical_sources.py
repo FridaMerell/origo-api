@@ -711,7 +711,22 @@ class HistoricalSheetStatusTests(SimpleTestCase):
         for (z, x, y), data in tiles:
             (folder / str(z) / str(x)).mkdir(parents=True, exist_ok=True)
             (folder / str(z) / str(x) / f"{y}.webp").write_bytes(data)
-        (folder / "done").write_text("", "utf-8")
+        (folder / "done").write_text("1 11", "utf-8")
+
+    def test_tiles_stored_without_any_or_from_a_higher_zoom_are_not_ready(self):
+        for edition_id, done in (("7f0a-1950", "0 11"), ("7f1a-1950", "120"), ("7f2a-1950", "0")):
+            folder = lantmateriet_kartblad._tiles_dir("ekonomiska", edition_id)
+            folder.mkdir(parents=True)
+            (folder / "done").write_text(done, "utf-8")
+        self.assertFalse(lantmateriet_kartblad.is_ready("ekonomiska", "7f0a-1950"))
+        self.assertTrue(lantmateriet_kartblad.is_ready("ekonomiska", "7f1a-1950"))
+        self.assertFalse(lantmateriet_kartblad.is_ready("ekonomiska", "7f2a-1950"))
+        folder = lantmateriet_kartblad._tiles_dir("generalstabskartan", "J243-92-1")
+        folder.mkdir(parents=True)
+        (folder / "done").write_text("120", "utf-8")
+        self.assertFalse(lantmateriet_kartblad.is_ready("generalstabskartan", "J243-92-1"))
+        (folder / "done").write_text("150 9", "utf-8")
+        self.assertTrue(lantmateriet_kartblad.is_ready("generalstabskartan", "J243-92-1"))
 
     def test_a_tile_before_the_index_is_read_is_empty_and_not_complete(self):
         (self.root / "index.json").unlink()
@@ -736,17 +751,28 @@ class HistoricalSheetStatusTests(SimpleTestCase):
                 lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01), None)
         build.enqueue.assert_called_once_with()
 
-    def test_the_status_queues_nothing_and_tells_stored_from_not_preloaded(self):
+    def test_the_status_queues_the_sheets_in_view_not_stored_yet_once(self):
         self._store("7f0a-1950")
         caches["geodata"].set(lantmateriet_kartblad._queued_key("ekonomiska", "7f1a-1950"), True)
         with mock.patch("origo.tasks.prepare_historical_sheet") as task:
+            for _ in range(2):
+                status = lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01), None)
+        task.enqueue.assert_called_once_with("ekonomiska", "7f2a-1950")
+        self.assertEqual(
+            {k: status[k] for k in ("total", "ready", "preparing", "too_many", "failed")},
+            {"total": 3, "ready": 1, "preparing": 2, "too_many": 0, "failed": 0},
+        )
+        self.assertEqual(status["years"], [1950])
+
+    def test_a_view_with_too_many_sheets_not_stored_queues_none(self):
+        self._store("7f0a-1950")
+        with mock.patch.object(lantmateriet_kartblad, "MAX_ON_DEMAND", 1), mock.patch("origo.tasks.prepare_historical_sheet") as task:
             status = lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01), None)
         task.enqueue.assert_not_called()
         self.assertEqual(
-            {k: status[k] for k in ("total", "ready", "preparing", "not_preloaded", "failed")},
-            {"total": 3, "ready": 1, "preparing": 1, "not_preloaded": 1, "failed": 0},
+            {k: status[k] for k in ("total", "ready", "preparing", "too_many")},
+            {"total": 3, "ready": 1, "preparing": 0, "too_many": 2},
         )
-        self.assertEqual(status["years"], [1950])
 
     def test_the_preload_queues_what_is_missing_once(self):
         self._store("7f0a-1950")

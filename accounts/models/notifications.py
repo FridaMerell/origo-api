@@ -23,6 +23,8 @@ class Notification(models.Model):
     message = models.TextField()
     # Where the notification leads; blank opens the app it belongs to.
     url = models.URLField(max_length=500, blank=True)
+    # En bild som push-notisen visar, där webbläsaren kan; tom ger ingen bild.
+    image_url = models.URLField(max_length=2000, blank=True)
     is_read = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     sent_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name="sent_notifications")

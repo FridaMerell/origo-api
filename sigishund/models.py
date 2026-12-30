@@ -15,6 +15,8 @@ class SiggePhoto(models.Model):
         related_name="sigishund_photos",
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    # Dagen bilden togs, ur filens EXIF; null när filen inte säger det.
+    taken_on = models.DateField(null=True, blank=True)
     # The last day the photo was the day's photo; null until it has been.
     last_featured_on = models.DateField(null=True, blank=True)
 

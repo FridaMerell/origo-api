@@ -212,7 +212,8 @@ class HistoricalSheetTileView(APIView):
 
 class HistoricalSheetStatusView(_AreaView):
     """GET ?bbox=...&year=: the state of the sheets the view shows of a
-    series. Queues nothing: the sheets are preloaded around the houses."""
+    series. Queues the ones not stored yet, when the view is zoomed in
+    enough; around the houses they are preloaded."""
 
     def get(self, request, series: str):
         bbox = _parse_bbox(request)

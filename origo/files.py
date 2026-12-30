@@ -11,7 +11,9 @@ import re
 from pathlib import Path
 
 from django.conf import settings
-from django.http import FileResponse, HttpResponse, StreamingHttpResponse
+from urllib.parse import quote
+
+from django.http import FileResponse, HttpResponse, HttpResponseRedirect, StreamingHttpResponse
 from rest_framework import permissions, status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.exceptions import NotFound
@@ -120,6 +122,17 @@ def _write_failed(path: Path, exc: OSError) -> Response:
     )
 
 
+def _fallback(key: str) -> HttpResponseRedirect | None:
+    """Omdirigering till ORIGO_STORAGE_FALLBACK_URL för en publik fil som inte
+    finns på den egna volymen, eller None när den inte är satt eller filen inte
+    är publik. Används i utvecklingsmiljön, där databasen är kopierad men
+    filerna ligger kvar på produktionens volym."""
+    base = settings.ORIGO_STORAGE_FALLBACK_URL
+    if not base or not key.startswith(PUBLIC_PREFIXES):
+        return None
+    return HttpResponseRedirect(base.rstrip("/") + "/" + "/".join(quote(part) for part in key.split("/")))
+
+
 def _owns_folder(user, key: str) -> bool:
     """Bara mappar som är en användares egna, ``<app>/<user id>/…``, kan
     tömmas av den användaren; övriga appars filer tas aldrig bort härifrån."""
@@ -152,7 +165,13 @@ class StoredFileView(APIView):
         return super().handle_exception(exc)
 
     def get(self, request, key: str):
-        path = _path_for(key)
+        try:
+            path = _path_for(key)
+        except _NotConfigured:
+            redirect = _fallback(key)
+            if redirect is None:
+                raise
+            return redirect
         if path is None:
             return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
         # stat i stället för is_file: is_file svarar False även när filen finns
@@ -161,7 +180,7 @@ class StoredFileView(APIView):
             info = path.stat()
             handle = path.open("rb")
         except FileNotFoundError:
-            return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
+            return _fallback(key) or Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
         except PermissionError:
             # Sökvägen loggas på servern, aldrig i svaret.
             logger.error("Django får inte läsa %s på filvolymen.", path)

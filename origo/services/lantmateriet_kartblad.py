@@ -6,13 +6,15 @@ All are open data on Lantmäteriet's anonymous FTP server
 (download-opendata.lantmateriet.se); there is no view service or API for
 them. A sheet is a large scanned GeoTIFF. A background task
 (``prepare_sheet``) fetches it once and keeps a small copy on the geodata
-volume, then cuts the copy into map tiles (WebP, zoom ``MIN_ZOOM`` to the
-series' ``MAX_ZOOM``) that are stored beside it. A tile request only reads
+volume, then cuts the copy into map tiles (WebP, the series' ``MIN_ZOOM``
+to its ``MAX_ZOOM``) that are stored beside it. A tile request only reads
 those files; nothing is fetched or reprojected while the map is looked at.
 
 The sheets are preloaded around every house (``preload_around``, a daily
-task and one when a house is saved). A view never queues a sheet: outside
-the preloaded areas the map says so.
+task and one when a house is saved). Anywhere else a sheet is fetched on
+demand: the view's status queues the editions it shows that are not stored
+yet, at most ``MAX_ON_DEMAND`` at a time, so a view zoomed far out queues
+nothing until it is zoomed in.
 
 Editions (verified live, December 2026): Ekonomiska kartan has 2-4 editions
 of 334 of its 11 573 sheets, all kept, one file each; Häradsekonomiska
@@ -81,8 +83,10 @@ EKONOMISKA_ROOT = "/Ekonomiska_kartan"
 EKONOMISKA_NAME = re.compile(r"^133_(\d+)([a-z])(\d)([a-j])(\d\d)(-\d+)?_0_b2\.tif$")
 
 TILE_SIZE = 512
-# Same tile zooms as the orthophotos: tile zoom 11 shows at map zoom 12.
-MIN_ZOOM = 11
+# The lowest zoom whose tiles are stored; the map shows nothing further out.
+# Generalstabskartan, 1:100 000 and 40-50 km a sheet, is looked at further
+# out than the others.
+MIN_ZOOM = {HARAD: 11, EKONOMISKA: 11, GENERALSTAB: 9}
 # The highest zoom whose tiles are stored: past it a tile would only
 # enlarge the scan, which the map does itself. A 512 px tile at zoom 15 is
 # 1.2 m a pixel on the ground at 60° N: Ekonomiska kartan is scanned at 1 m
@@ -97,6 +101,10 @@ INDEX_VERSION = 2
 # if the worker never runs the task; then the next preload queues it again.
 QUEUED_SECONDS = 24 * 60 * 60
 INDEX_QUEUED_SECONDS = 60 * 60
+# A view queues the editions it shows only when at most this many of them
+# are not stored yet: a phone at zoom 12-13 or a desktop at zoom 13 over
+# Ekonomiska kartan's 5 km sheets.
+MAX_ON_DEMAND = 40
 INDEX_MEMORY: dict[str, Any] = {}
 _INDEX_LOCK = threading.Lock()
 
@@ -147,12 +155,25 @@ def _tiles_dir(series: str, edition_id: str) -> Path:
 
 
 def _done_path(series: str, edition_id: str) -> Path:
-    """Written last, when every tile of the edition is stored."""
+    """Written last, when every tile of the edition is stored: how many, and
+    from which zoom ("120 9"); written before the lowest zoom was kept, only
+    how many, from zoom 11."""
     return _tiles_dir(series, edition_id) / "done"
 
 
 def is_ready(series: str, edition_id: str) -> bool:
-    return _done_path(series, edition_id).exists()
+    """Stored with at least one tile and from the series' lowest zoom. Tiles
+    stored without any (the sheet placed wrong) or from a higher zoom are cut
+    again."""
+    try:
+        written = _done_path(series, edition_id).read_text("utf-8").split()
+    except FileNotFoundError:
+        return False
+    try:
+        count, lowest = int(written[0]), int(written[1]) if len(written) > 1 else 11
+    except (IndexError, ValueError):
+        return False
+    return count > 0 and lowest <= MIN_ZOOM[series]
 
 
 def _queued_key(series: str, edition_id: str) -> str:
@@ -690,7 +711,7 @@ def _write_tiles(series: str, edition: dict[str, Any]) -> int:
     count = 0
     try:
         with rasterio.open(sheet_path(series, edition["id"])) as source:
-            for z in range(MIN_ZOOM, MAX_ZOOM[series] + 1):
+            for z in range(MIN_ZOOM[series], MAX_ZOOM[series] + 1):
                 left, top = _tile_of(west, north, z)
                 right, bottom = _tile_of(east, south, z)
                 for x in range(left, right + 1):
@@ -711,8 +732,12 @@ def _write_tiles(series: str, edition: dict[str, Any]) -> int:
                         path.parent.mkdir(parents=True, exist_ok=True)
                         path.write_bytes(_encode(pixels))
                         count += 1
+        if not count:
+            # Every tile of the sheet's area came out transparent: the copy
+            # is not where the index puts the sheet.
+            raise SheetError(f"Sheet {edition['id']} gave no map in its area.")
         partial.mkdir(parents=True, exist_ok=True)
-        (partial / "done").write_text(str(count), "utf-8")
+        (partial / "done").write_text(f"{count} {MIN_ZOOM[series]}", "utf-8")
         if folder.exists():
             shutil.rmtree(folder)
         os.replace(partial, folder)
@@ -797,10 +822,12 @@ def preload_around(lon: float, lat: float) -> dict[str, int]:
 
 def view_status(series: str, bbox: tuple[float, float, float, float], year: int | None) -> dict[str, Any]:
     """The state of the editions the view shows for the year: stored,
-    failed, being prepared, or not preloaded here. Queues nothing but the
-    index, when there is none (once an hour at most). years: the years of
+    failed or being prepared. Queues the ones not stored yet (each once, see
+    ``QUEUED_SECONDS``) when they are at most ``MAX_ON_DEMAND``; with more,
+    queues none and counts them as too_many, to be zoomed in on. Queues the
+    index when there is none (once an hour at most). years: the years of
     every edition in the view, to choose from."""
-    from origo.tasks import build_historical_sheet_index
+    from origo.tasks import build_historical_sheet_index, prepare_historical_sheet
 
     if series not in SERIES:
         raise SheetError(f"Unknown series {series}.")
@@ -812,16 +839,25 @@ def view_status(series: str, bbox: tuple[float, float, float, float], year: int 
             build_historical_sheet_index.enqueue()
         raise
     shown = _chosen(editions, year)
-    counts = {"ready": 0, "failed": 0, "preparing": 0, "not_preloaded": 0}
+    counts = {"ready": 0, "failed": 0, "preparing": 0, "too_many": 0}
+    missing = []
     for edition in shown:
         if is_ready(series, edition["id"]):
             counts["ready"] += 1
         elif _failed_path(series, edition["id"]).exists():
             counts["failed"] += 1
-        elif cache.get(_queued_key(series, edition["id"])):
-            counts["preparing"] += 1
         else:
-            counts["not_preloaded"] += 1
+            missing.append(edition["id"])
+    if len(missing) > MAX_ON_DEMAND:
+        counts["too_many"] = len(missing)
+    else:
+        # One read for the whole view; an add only for what is not queued.
+        queued = cache.get_many([_queued_key(series, edition_id) for edition_id in missing])
+        for edition_id in missing:
+            key = _queued_key(series, edition_id)
+            if key not in queued and cache.add(key, True, timeout=QUEUED_SECONDS):
+                prepare_historical_sheet.enqueue(series, edition_id)
+        counts["preparing"] = len(missing)
     return {
         "total": len(shown),
         **counts,
@@ -855,7 +891,7 @@ def tile(series: str, year: int | None, z: int, x: int, y: int) -> tuple[bytes, 
     failed (so the tile will not change). One edition's tile is sent as it is
     stored; where sheets meet, their tiles are laid over each other. None
     for an unknown series or a zoom outside the range."""
-    if series not in SERIES or not MIN_ZOOM <= z <= MAX_ZOOM[series] or not (0 <= x < 2**z and 0 <= y < 2**z):
+    if series not in SERIES or not MIN_ZOOM[series] <= z <= MAX_ZOOM[series] or not (0 <= x < 2**z and 0 <= y < 2**z):
         return None
     # Until the index is read nothing is known about the tile: it is sent
     # empty and not cached, and the view's status says why.

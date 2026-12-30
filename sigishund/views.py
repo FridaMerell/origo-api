@@ -1,3 +1,5 @@
+from django.db.models import CharField, F, Value
+from django.db.models.functions import MD5, Cast, Concat
 from rest_framework import mixins, permissions, status, viewsets
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.decorators import api_view, permission_classes
@@ -38,13 +40,24 @@ class SiggePhotoViewSet(
     owner_field = "uploaded_by"
 
     def get_queryset(self):
-        """``?ordning=slump`` gives a random selection without the day's photo, for the start page."""
+        """``?ordning=slump`` gives a random selection without the day's photo, for the start page.
+        Med ``&fro=<tal>`` är ordningen densamma på varje sida, så att sidan kan hämta fler bilder
+        när man rullar utan att någon kommer två gånger; utan frö slumpas den på nytt varje gång."""
         queryset = super().get_queryset()
         if self.action == "list" and self.request.query_params.get("ordning") == "slump":
             today = daily.current_photo()
             if today is not None:
                 queryset = queryset.exclude(pk=today.pk)
-            queryset = queryset.order_by("?")
+            seed = self.request.query_params.get("fro", "")
+            if seed.isdigit() and len(seed) <= 12:
+                # En hash av id och frö: slumpmässig ordning som går att upprepa.
+                key = MD5(Concat(Cast("pk", CharField()), Value(f":{seed}"), output_field=CharField()))
+                queryset = queryset.order_by(key, "pk")
+            else:
+                queryset = queryset.order_by("?")
+        elif self.action == "list" and self.request.query_params.get("ordning") == "tid":
+            # Tidslinjen: äldst först, bilder utan datum sist.
+            queryset = queryset.order_by(F("taken_on").asc(nulls_last=True), "pk")
         return queryset
 
     def perform_create(self, serializer):

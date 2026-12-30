@@ -50,7 +50,7 @@ def build_notification_payload(notification):
     else:
         root_url = tenant_root_url(tenant)
         icon = f"/{tenant}/icon.png"
-    return {
+    payload = {
         "title": title,
         "body": body,
         "url": notification.url or root_url,
@@ -58,6 +58,9 @@ def build_notification_payload(notification):
         "notificationId": str(notification.pk),
         "icon": icon,
     }
+    if notification.image_url:
+        payload["image"] = notification.image_url
+    return payload
 
 
 def _deliver(subscription, payload):

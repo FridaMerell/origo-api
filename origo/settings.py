@@ -310,6 +310,10 @@ STORAGES = {
 # monterad här); frontenden faller tillbaka på R2 när den inte är satt eller
 # inte svarar. Se origo/files.py.
 ORIGO_STORAGE_ROOT = os.environ.get("ORIGO_STORAGE_ROOT", "")
+# Bara i utvecklingsmiljön: en publik fil som inte finns på den egna volymen
+# omdirigeras hit, <adress><nyckel>, t.ex. https://<prod-api>/api/files/.
+# Tom i produktion.
+ORIGO_STORAGE_FALLBACK_URL = os.environ.get("ORIGO_STORAGE_FALLBACK_URL", "")
 
 
 # Email (Resend)
@@ -391,6 +395,10 @@ TASKS = {
 # primary domain is not listed first.
 
 ROOT_DOMAIN = os.environ.get("ROOT_DOMAIN", DOMAINS[0])
+
+# API:ets egen publika adress, samma som frontendens NEXT_PUBLIC_ORIGO_API_URL, för
+# adresser som läses utan frontend (bilden i en push-notis). Tom ger ingen sådan adress.
+PUBLIC_API_URL = os.environ.get("PUBLIC_API_URL", "").rstrip("/")
 
 SESSION_COOKIE_DOMAIN = f".{ROOT_DOMAIN}"
 CSRF_COOKIE_DOMAIN = f".{ROOT_DOMAIN}"

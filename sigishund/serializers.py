@@ -11,12 +11,12 @@ class SiggePhotoSerializer(serializers.ModelSerializer):
         model = SiggePhoto
         fields = [
             "id", "path", "thumbnail_path", "uploaded_by", "uploaded_by_name",
-            "created_at", "last_featured_on",
+            "created_at", "taken_on", "last_featured_on",
         ]
         read_only_fields = ["created_at", "last_featured_on"]
 
     def get_uploaded_by_name(self, obj):
-        return obj.uploaded_by.first_name or obj.uploaded_by.username
+        return obj.uploaded_by.username
 
     def to_representation(self, instance):
         # Bilderna går att se utan inloggning, men vem som lagt in dem visas bara för inloggade.

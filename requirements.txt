@@ -23,3 +23,5 @@ python-docx==1.2.0
 fonttools==4.60.1
 # Reads Lantmäteriet's historical map sheets (GeoTIFF) for the map tiles; bundles GDAL.
 rasterio==1.5.2
+# Läser tagningsdatumet ur EXIF i Sigishunds bilder, också HEIC (fyll_tagningsdatum).
+ExifRead==3.0.0
