@@ -95,21 +95,35 @@ class StoredFileView(APIView):
 
     def get(self, request, key: str):
         path = _path_for(key)
-        if path is None or not path.is_file():
+        if path is None:
             return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
-        size = path.stat().st_size
+        # stat i stället för is_file: is_file svarar False även när filen finns
+        # men inte får läsas, och då ska felet synas som det är.
+        try:
+            info = path.stat()
+            handle = path.open("rb")
+        except FileNotFoundError:
+            return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
+        except PermissionError:
+            return Response(
+                {"detail": f"Django får inte läsa {path} på filvolymen."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        except IsADirectoryError:
+            return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
+        size = info.st_size
         try:
             byte_range = _byte_range(request.headers.get("Range", ""), size)
         except ValueError:
+            handle.close()
             response = HttpResponse(status=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
             response["Content-Range"] = f"bytes */{size}"
             return response
 
         if byte_range is None:
-            response = FileResponse(path.open("rb"))
+            response = FileResponse(handle)
         else:
             start, end = byte_range
-            handle = path.open("rb")
             handle.seek(start)
             response = StreamingHttpResponse(
                 _read(handle, end - start + 1),
@@ -131,6 +145,15 @@ class StoredFileView(APIView):
         path = _path_for(key)
         if path is None:
             return Response({"detail": "Ogiltig nyckel."}, status=status.HTTP_400_BAD_REQUEST)
+        # Roten är volymens monteringspunkt och skapas aldrig här: saknas den är
+        # volymen inte monterad, och en fil som skrevs ändå hamnade på
+        # containerns egen disk, som töms vid omstart.
+        root = Path(settings.ORIGO_STORAGE_ROOT)
+        if not root.is_dir():
+            return Response(
+                {"detail": f"Filvolymen är inte monterad på {root}."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             # Nycklarna är unika; en befintlig fil skrivs aldrig över.
