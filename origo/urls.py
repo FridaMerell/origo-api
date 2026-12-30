@@ -17,6 +17,20 @@ Including another URLconf
 from django.urls import include, path
 
 from origo.admin import site
+from origo.files import StoredFileView
+from origo.views import (
+    HeritagePhotosView,
+    HeritageSitesView,
+    HeritageSiteView,
+    HistoricalMapSheetView,
+    HistoricalOrthophotoLayersView,
+    HistoricalSheetStatusView,
+    HistoricalSheetTileView,
+    HistoricalOrthophotoTileView,
+    HistoricalPlacesView,
+    HistoricalPlaceView,
+    PlaceFolkloreView,
+)
 from tempus.views import BirdnetDetectionIngestView, BirdnetDetectionStreamView
 
 urlpatterns = [
@@ -29,6 +43,35 @@ urlpatterns = [
     path('api/tempus/', include('tempus.urls')),
     path('api/caelus/', include('caelus.urls')),
     path('api/sigishund/', include('sigishund.urls')),
+    path('api/geodata/', include('geodata.urls')),
+    path('api/files/<path:key>', StoredFileView.as_view(), name='stored-file'),
     path('api/birdnet/detections', BirdnetDetectionIngestView.as_view(), name='birdnet-detections'),
     path('api/birdnet/detections/stream', BirdnetDetectionStreamView.as_view(), name='birdnet-detection-stream'),
+    path('api/historical-maps/places/', HistoricalPlacesView.as_view(), name='historical-places'),
+    path('api/historical-maps/places/<str:place_id>/', HistoricalPlaceView.as_view(), name='historical-place'),
+    path('api/historical-maps/sheets/<str:image_id>/', HistoricalMapSheetView.as_view(), name='historical-map-sheet'),
+    path(
+        'api/historical-maps/orthophoto/layers/',
+        HistoricalOrthophotoLayersView.as_view(),
+        name='historical-orthophoto-layers',
+    ),
+    path(
+        'api/historical-maps/orthophoto/<slug:layer>/<int:z>/<int:x>/<int:y>.jpg',
+        HistoricalOrthophotoTileView.as_view(),
+        name='historical-orthophoto-tile',
+    ),
+    path(
+        'api/historical-maps/series/<slug:series>/status/',
+        HistoricalSheetStatusView.as_view(),
+        name='historical-sheet-status',
+    ),
+    path(
+        'api/historical-maps/series/<slug:series>/<int:z>/<int:x>/<int:y>.png',
+        HistoricalSheetTileView.as_view(),
+        name='historical-sheet-tile',
+    ),
+    path('api/heritage-sites/', HeritageSitesView.as_view(), name='heritage-sites'),
+    path('api/heritage-photos/', HeritagePhotosView.as_view(), name='heritage-photos'),
+    path('api/place-folklore/', PlaceFolkloreView.as_view(), name='place-folklore'),
+    path('api/heritage-sites/<str:kind>/<str:key>/', HeritageSiteView.as_view(), name='heritage-site'),
 ]

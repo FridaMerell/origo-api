@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlparse
 
+from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -125,6 +126,7 @@ INSTALLED_APPS = [
     "tempus",
     "caelus",
     "sigishund",
+    "geodata",
 ]
 
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
@@ -302,6 +304,11 @@ STORAGES = {
     },
 }
 
+# Uppladdade filer från alla appar ligger på serverns volym (Dokku-lagringen
+# monterad här); frontenden faller tillbaka på R2 när den inte är satt eller
+# inte svarar. Se origo/files.py.
+ORIGO_STORAGE_ROOT = os.environ.get("ORIGO_STORAGE_ROOT", "")
+
 
 # Email (Resend)
 # Keys are supplied only by the deployment environment, never committed here.
@@ -347,6 +354,12 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "push-subscriptions": "30/min",
         "push-test": "6/min",
+        # origo/views.py: each map view asks for one area from each source;
+        # single items (a place, a sheet, a site) come several at a time.
+        "historical-areas": "60/min",
+        "historical-items": "240/min",
+        # One map view asks for 20-40 orthophoto tiles at once.
+        "historical-tiles": "900/min",
     },
 }
 
@@ -430,6 +443,9 @@ CORS_ALLOWED_ORIGINS = (
 )
 
 CORS_ALLOW_CREDENTIALS = True
+# Sidor som läser början av en fil direkt från /api/files (t.ex. EXIF-datum)
+# skickar ett byte-intervall.
+CORS_ALLOW_HEADERS = (*default_headers, "range")
 
 CSRF_TRUSTED_ORIGINS = _explicit_origins("CSRF_TRUSTED_ORIGINS") or CORS_ALLOWED_ORIGINS
 
@@ -642,6 +658,20 @@ TEMPUS_MAP_BASEMAP = {
     "initial_view": {"center": [15.0, 62.0], "zoom": 4.5},
 }
 
+# Stored map data (geodata app): one gzip file per source and map block,
+# kept until someone reloads it from the admin. In production ROOT must be a
+# Dokku storage mount (`dokku storage:mount`), never the container's own
+# filesystem, which every deploy throws away.
+GEODATA = {
+    "ROOT": os.environ.get("GEODATA_ROOT", str(BASE_DIR / "geodata-store")),
+    # Padding around a place's bounding box that is fetched when it is saved.
+    "BUFFER_METRES": int(os.environ.get("GEODATA_BUFFER_METRES", "2000")),
+    # Largest padded area one place may cover. Larger places are refused.
+    "MAX_AREA_KM2": float(os.environ.get("GEODATA_MAX_AREA_KM2", "400")),
+    # Most blocks one map request may ask about (a viewport, not a place).
+    "MAX_BLOCKS_PER_REQUEST": int(os.environ.get("GEODATA_MAX_BLOCKS_PER_REQUEST", "36")),
+}
+
 
 # OpenStreetMap building footprints via the public Overpass API - replaces
 # Lantmäteriet's Byggnad Direkt (needs a legal review) for the Locale layers.
@@ -669,4 +699,93 @@ TRAFIKVERKET_API = {
     ),
     "PAGE_SIZE": int(os.environ.get("TRAFIKVERKET_PAGE_SIZE", "1000")),
     "MAX_FEATURES": int(os.environ.get("TRAFIKVERKET_MAX_FEATURES", "20000")),
+}
+
+# Riksarkivet: historical settlements (TORA, EntryScape Solr search) and the
+# map sheets their coordinates come from (IIIF Image API v3). No key; metadata
+# CC0, images mostly public domain mark. See origo/services/riksarkivet.py.
+RIKSARKIVET = {
+    "SEARCH_URL": os.environ.get(
+        "RIKSARKIVET_SEARCH_URL", "https://tora.entryscape.net/store/search"
+    ),
+    "IIIF_URL": os.environ.get("RIKSARKIVET_IIIF_URL", "https://lbiiif.riksarkivet.se/v3"),
+    "VIEWER_URL": os.environ.get(
+        "RIKSARKIVET_VIEWER_URL", "https://sok.riksarkivet.se/bildvisning"
+    ),
+    "USER_AGENT": os.environ.get("RIKSARKIVET_USER_AGENT", "origo"),
+    "TIMEOUT": float(os.environ.get("RIKSARKIVET_TIMEOUT", "30")),
+    "CACHE_SECONDS": int(
+        os.environ.get("RIKSARKIVET_CACHE_SECONDS", str(60 * 60 * 24 * 30))
+    ),
+    "MAX_CELLS": int(os.environ.get("RIKSARKIVET_MAX_CELLS", "16")),
+    "MAX_PAGES": int(os.environ.get("RIKSARKIVET_MAX_PAGES", "50")),
+    "WORKERS": int(os.environ.get("RIKSARKIVET_WORKERS", "6")),
+}
+
+# Lantmäteriet's historical orthophotos (Ortofoto historiska Visning), a WMS
+# served as tiles through the backend. Falls back to the Marktäcke Geotorget
+# credentials unless its own are set. See origo/services/lantmateriet_ortofoto.py.
+LANTMATERIET_HISTORICAL_ORTHOPHOTO = {
+    "BASE_URL": os.environ.get(
+        "LANTMATERIET_HISTORICAL_ORTHOPHOTO_BASE_URL",
+        "https://maps.lantmateriet.se/historiska-ortofoton/wms/v1",
+    ),
+    "ACCESS_TOKEN": os.environ.get(
+        "LANTMATERIET_HISTORICAL_ORTHOPHOTO_ACCESS_TOKEN",
+        os.environ.get("LANTMATERIET_MARKTACKE_ACCESS_TOKEN"),
+    ),
+    "USERNAME": os.environ.get(
+        "LANTMATERIET_HISTORICAL_ORTHOPHOTO_USERNAME",
+        os.environ.get("LANTMATERIET_MARKTACKE_USERNAME"),
+    ),
+    "PASSWORD": os.environ.get(
+        "LANTMATERIET_HISTORICAL_ORTHOPHOTO_PASSWORD",
+        os.environ.get("LANTMATERIET_MARKTACKE_PASSWORD"),
+    ),
+    "TIMEOUT": float(os.environ.get("LANTMATERIET_HISTORICAL_ORTHOPHOTO_TIMEOUT", "15")),
+    "CACHE_SECONDS": int(
+        os.environ.get("LANTMATERIET_HISTORICAL_ORTHOPHOTO_CACHE_SECONDS", str(60 * 60 * 24 * 365))
+    ),
+}
+
+# Lantmäteriet's historical map sheets (Häradsekonomiska and Ekonomiska
+# kartan), open data on an anonymous FTP server. Prepared copies are kept on
+# the geodata volume. See origo/services/lantmateriet_kartblad.py.
+LANTMATERIET_HISTORICAL_SHEETS = {
+    "FTP_HOST": os.environ.get("LANTMATERIET_OPENDATA_FTP_HOST", "download-opendata.lantmateriet.se"),
+    "ROOT": os.environ.get("HISTORICAL_SHEETS_ROOT", str(Path(GEODATA["ROOT"]) / "historical-sheets")),
+    "TIMEOUT": float(os.environ.get("LANTMATERIET_OPENDATA_FTP_TIMEOUT", "60")),
+}
+
+# RAÄ's view service for remains: the register's facts for one remain (RAÄ
+# number, type, assessment). No key. See origo/services/raa_lamningar.py.
+RAA_LAMNINGAR = {
+    "URL": os.environ.get("RAA_LAMNINGAR_URL", "https://pub.raa.se/visning/lamningar_v1/wms"),
+    "USER_AGENT": os.environ.get("RAA_LAMNINGAR_USER_AGENT", "origo"),
+    "TIMEOUT": float(os.environ.get("RAA_LAMNINGAR_TIMEOUT", "15")),
+    "CACHE_SECONDS": int(os.environ.get("RAA_LAMNINGAR_CACHE_SECONDS", str(60 * 60 * 24 * 7))),
+}
+
+# Isof (Institutet för språk och folkminnen): the place-name register's
+# archive cards and Sägenkartan's legends. Open data, CC BY; no key. See
+# origo/services/isof.py.
+ISOF = {
+    "PLACE_NAME_URL": os.environ.get("ISOF_PLACE_NAME_URL", "https://placenameservice.isof.se/v1"),
+    "LEGEND_URL": os.environ.get("ISOF_LEGEND_URL", "https://ull.isof.se/folkeservice/api/es"),
+    "USER_AGENT": os.environ.get("ISOF_USER_AGENT", "origo"),
+    "TIMEOUT": float(os.environ.get("ISOF_TIMEOUT", "20")),
+    "CACHE_SECONDS": int(os.environ.get("ISOF_CACHE_SECONDS", str(60 * 60 * 24 * 7))),
+}
+
+# K-samsök (Riksantikvarieämbetet): ancient and historical remains and listed
+# buildings, searched by bounding box. No key. See origo/services/ksamsok.py.
+KSAMSOK = {
+    "URL": os.environ.get("KSAMSOK_URL", "https://kulturarvsdata.se/ksamsok/api"),
+    "USER_AGENT": os.environ.get("KSAMSOK_USER_AGENT", "origo"),
+    "TIMEOUT": float(os.environ.get("KSAMSOK_TIMEOUT", "30")),
+    "CACHE_SECONDS": int(os.environ.get("KSAMSOK_CACHE_SECONDS", str(60 * 60 * 24 * 7))),
+    "PAGE_SIZE": int(os.environ.get("KSAMSOK_PAGE_SIZE", "500")),
+    "MAX_ITEMS": int(os.environ.get("KSAMSOK_MAX_ITEMS", "5000")),
+    "MAX_TILES": int(os.environ.get("KSAMSOK_MAX_TILES", "16")),
+    "WORKERS": int(os.environ.get("KSAMSOK_WORKERS", "4")),
 }
