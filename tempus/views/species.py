@@ -15,6 +15,7 @@ from django.db.models import (
     Value,
     When,
 )
+from django.utils import timezone
 from django_filters.rest_framework import BooleanFilter, DjangoFilterBackend, FilterSet, NumberFilter
 from rest_framework import filters, permissions, status, viewsets
 from rest_framework.decorators import action
@@ -222,8 +223,14 @@ class SpeciesViewSet(SharedDataViewSet):
         )
         followed = follows
         is_notify = follows.filter(notifications_enabled=True)
+        # Bara öppna checklistor: en checklista vars slutdatum passerat går inte att registrera mot.
         checklist_items = (
-            ChecklistItem.objects.filter(checklist__user=user).select_related("checklist")
+            ChecklistItem.objects.filter(checklist__user=user)
+            .filter(
+                Q(checklist__end_date__isnull=True)
+                | Q(checklist__end_date__gte=timezone.localdate())
+            )
+            .select_related("checklist")
             if user.is_authenticated
             else ChecklistItem.objects.none()
         )

@@ -1,6 +1,12 @@
+import datetime
+
 from rest_framework import serializers
 
+from sigishund import daily
 from sigishund.models import Nickname, SiggePhoto
+
+# Sigges födelsedag; ingen bild av honom är äldre.
+BORN = datetime.date(2011, 12, 11)
 
 
 class SiggePhotoSerializer(serializers.ModelSerializer):
@@ -33,6 +39,22 @@ class SiggePhotoSerializer(serializers.ModelSerializer):
             if not attrs[field].startswith("sigishund/"):
                 raise serializers.ValidationError({field: "The file must be in the sigishund folder."})
         return attrs
+
+
+class SiggePhotoDateSerializer(serializers.ModelSerializer):
+    """Bara dagen bilden togs, för bilder vars fil inte säger det (till exempel från Snapchat)."""
+
+    class Meta:
+        model = SiggePhoto
+        fields = ["taken_on"]
+        extra_kwargs = {"taken_on": {"required": True, "allow_null": False}}
+
+    def validate_taken_on(self, value):
+        if value < BORN:
+            raise serializers.ValidationError("Dagen är före Sigges födelsedag.")
+        if value > daily.local_today():
+            raise serializers.ValidationError("Dagen har inte varit än.")
+        return value
 
 
 class NicknameSerializer(serializers.ModelSerializer):

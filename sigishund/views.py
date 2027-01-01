@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from origo.pagination import StandardPagination
 from sigishund import daily
 from sigishund.models import Nickname, SiggePhoto
-from sigishund.serializers import NicknameSerializer, SiggePhotoSerializer
+from sigishund.serializers import NicknameSerializer, SiggePhotoDateSerializer, SiggePhotoSerializer
 
 
 class _OwnerDeletes:
@@ -62,6 +62,15 @@ class SiggePhotoViewSet(
 
     def perform_create(self, serializer):
         serializer.save(uploaded_by=self.request.user)
+
+    def partial_update(self, request, *args, **kwargs):
+        """PATCH ändrar bara dagen bilden togs; vilken inloggad som helst kan sätta den.
+        Svaret är hela bilden, som i listan."""
+        photo = self.get_object()
+        serializer = SiggePhotoDateSerializer(photo, data=request.data)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(SiggePhotoSerializer(photo, context=self.get_serializer_context()).data)
 
 
 class NicknameViewSet(

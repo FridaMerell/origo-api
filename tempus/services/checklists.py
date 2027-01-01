@@ -8,9 +8,15 @@ from django.contrib.auth.base_user import AbstractBaseUser
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Case, Max, Prefetch, When
+from django.utils import timezone
 
 from tempus.models import Checklist, ChecklistItem, Locale, Observation, SpeciesCategory
 from origo.services.geo import point_in_multipolygon
+
+
+def checklist_is_closed(checklist: Checklist) -> bool:
+    """Return whether the checklist's end date has passed (in local time)."""
+    return checklist.end_date is not None and checklist.end_date < timezone.localdate()
 
 
 def checklist_location_matches(
@@ -277,6 +283,9 @@ def record_checklist_sighting(
         raise ValidationError(
             "All checklist items must refer to the same species."
         )
+
+    if any(checklist_is_closed(item.checklist) for item in items):
+        raise ValidationError("The checklist's end date has passed.")
 
     observation = Observation.objects.create(
         user=user,

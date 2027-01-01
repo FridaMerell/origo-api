@@ -210,6 +210,16 @@ class ChecklistViewSet(viewsets.ModelViewSet):
             if search.isdigit():
                 matches |= Q(species__dyntaxa_taxon_id=int(search))
             queryset = queryset.filter(matches)
+        # Sedda eller osedda först; inom varje grupp, och utan parameter, gäller löpnumret.
+        ordering = request.query_params.get("ordering", "").strip()
+        if ordering == "observed":
+            queryset = queryset.order_by("-is_observed", "sequence")
+        elif ordering == "unobserved":
+            queryset = queryset.order_by("is_observed", "sequence")
+        elif ordering:
+            raise ValidationError(
+                {"ordering": "Ange observed (sedda först) eller unobserved (osedda först)."}
+            )
         page = self.paginate_queryset(queryset)
         serializer = ChecklistRegisterItemSerializer(page, many=True)
         return self.get_paginated_response(serializer.data)

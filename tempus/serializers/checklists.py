@@ -6,6 +6,7 @@ from rest_framework import serializers
 from tempus.models import Checklist, ChecklistItem, Observation, Species, SpeciesCategory
 from tempus.models.checklists import Locale
 from tempus.services.checklists import (
+    checklist_is_closed,
     link_observation_to_checklists,
     record_checklist_sighting,
     sync_observations_to_checklists,
@@ -19,6 +20,8 @@ class ChecklistSerializer(serializers.ModelSerializer):
     user = serializers.PrimaryKeyRelatedField(read_only=True)
     species_count = serializers.SerializerMethodField()
     completed_species_count = serializers.SerializerMethodField()
+    # Slutdatumet har passerat: inga nya registreringar mot checklistan.
+    is_closed = serializers.SerializerMethodField()
     species = serializers.ListField(
         child=serializers.UUIDField(), write_only=True, required=False, default=list
     )
@@ -46,6 +49,7 @@ class ChecklistSerializer(serializers.ModelSerializer):
             "completed_species_count",
             "start_date",
             "end_date",
+            "is_closed",
             "auto_add",
             "geo_area",
             "route",
@@ -57,6 +61,9 @@ class ChecklistSerializer(serializers.ModelSerializer):
             "locale"
         ]
         read_only_fields = ["id", "user", "created_at", "updated_at"]
+
+    def get_is_closed(self, obj):
+        return checklist_is_closed(obj)
 
     def get_species_count(self, obj):
         return obj.items.values("species").distinct().count()
@@ -312,6 +319,20 @@ class ObservationSerializer(serializers.ModelSerializer):
             if species and any(item.species_id != species.pk for item in items):
                 raise serializers.ValidationError(
                     {"checklist_items": "Every item must match the observed species."}
+                )
+            # Only newly added items are checked, so an observation already on a
+            # closed checklist can still be saved with its existing items.
+            existing_ids = (
+                set(self.instance.checklist_items.values_list("pk", flat=True))
+                if self.instance is not None
+                else set()
+            )
+            if any(
+                item.pk not in existing_ids and checklist_is_closed(item.checklist)
+                for item in items
+            ):
+                raise serializers.ValidationError(
+                    {"checklist_items": "The checklist's end date has passed."}
                 )
         return attrs
 
