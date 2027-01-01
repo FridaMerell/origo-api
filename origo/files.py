@@ -10,10 +10,11 @@ import os
 import re
 from pathlib import Path
 
+import requests
 from django.conf import settings
 from urllib.parse import quote
 
-from django.http import FileResponse, HttpResponse, HttpResponseRedirect, StreamingHttpResponse
+from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from rest_framework import permissions, status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
 from rest_framework.exceptions import NotFound
@@ -122,15 +123,75 @@ def _write_failed(path: Path, exc: OSError) -> Response:
     )
 
 
-def _fallback(key: str) -> HttpResponseRedirect | None:
-    """Omdirigering till ORIGO_STORAGE_FALLBACK_URL för en publik fil som inte
-    finns på den egna volymen, eller None när den inte är satt eller filen inte
-    är publik. Används i utvecklingsmiljön, där databasen är kopierad men
-    filerna ligger kvar på produktionens volym."""
+def _file_headers(response, known) -> None:
+    """Huvudena varje fil från volymen skickas med, lokal eller hämtad."""
+    response["Content-Disposition"] = "inline" if known else "attachment"
+    response["Accept-Ranges"] = "bytes"
+    response["X-Content-Type-Options"] = "nosniff"
+    # Filen får aldrig köra något eller hämta något, och bara frontendens
+    # sidor får rama in den.
+    response["Content-Security-Policy"] = "default-src 'none'; frame-ancestors " + " ".join(settings.CORS_ALLOWED_ORIGINS)
+    response.xframe_options_exempt = True
+
+
+def _stream_upstream(upstream):
+    with upstream:
+        yield from upstream.iter_content(_CHUNK)
+
+
+def _fallback(key: str, range_header: str) -> HttpResponse | StreamingHttpResponse | None:
+    """En publik fil som inte finns på den egna volymen, hämtad från
+    ORIGO_STORAGE_FALLBACK_URL och skickad vidare, eller None när den inte är
+    satt eller filen inte är publik. Används i utvecklingsmiljön, där databasen
+    är kopierad men filerna ligger kvar på produktionens volym.
+
+    Filen skickas vidare i stället för att webbläsaren omdirigeras: sidor som
+    läser filen med fetch (t.ex. EXIF) skulle annars stoppas av CORS på
+    produktionens server. Ett byte-intervall skickas vidare som det är."""
     base = settings.ORIGO_STORAGE_FALLBACK_URL
     if not base or not key.startswith(PUBLIC_PREFIXES):
         return None
-    return HttpResponseRedirect(base.rstrip("/") + "/" + "/".join(quote(part) for part in key.split("/")))
+    url = base.rstrip("/") + "/" + "/".join(quote(part) for part in key.split("/"))
+    try:
+        upstream = requests.get(
+            url,
+            headers={"Range": range_header} if range_header else {},
+            stream=True,
+            timeout=(5, 30),
+            allow_redirects=False,
+        )
+    except requests.RequestException as error:
+        logger.error("Filen %s kunde inte hämtas från reservvolymen: %s", key, error)
+        return Response(
+            {"detail": "Filen kunde inte hämtas från reservvolymen."},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
+    if upstream.status_code not in (200, 206, 416):
+        upstream.close()
+        if upstream.status_code == 404:
+            return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
+        logger.error("Reservvolymen svarade %s för %s.", upstream.status_code, key)
+        return Response(
+            {"detail": f"Reservvolymen svarade {upstream.status_code}."},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
+
+    # Typen bestäms av den egna ändelsen, som för en lokal fil, aldrig av svaret.
+    known = IMAGE_TYPES.get(Path(key).suffix.lower())
+    content_type = known[0] if known else "application/octet-stream"
+    if upstream.status_code == 416:
+        upstream.close()
+        response = HttpResponse(status=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
+    else:
+        response = StreamingHttpResponse(
+            _stream_upstream(upstream), status=upstream.status_code, content_type=content_type
+        )
+        if "Content-Length" in upstream.headers:
+            response["Content-Length"] = upstream.headers["Content-Length"]
+    if "Content-Range" in upstream.headers:
+        response["Content-Range"] = upstream.headers["Content-Range"]
+    _file_headers(response, known)
+    return response
 
 
 def _owns_folder(user, key: str) -> bool:
@@ -168,10 +229,10 @@ class StoredFileView(APIView):
         try:
             path = _path_for(key)
         except _NotConfigured:
-            redirect = _fallback(key)
-            if redirect is None:
+            fetched = _fallback(key, request.headers.get("Range", ""))
+            if fetched is None:
                 raise
-            return redirect
+            return fetched
         if path is None:
             return Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
         # stat i stället för is_file: is_file svarar False även när filen finns
@@ -180,7 +241,7 @@ class StoredFileView(APIView):
             info = path.stat()
             handle = path.open("rb")
         except FileNotFoundError:
-            return _fallback(key) or Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
+            return _fallback(key, request.headers.get("Range", "")) or Response({"detail": "Filen finns inte."}, status=status.HTTP_404_NOT_FOUND)
         except PermissionError:
             # Sökvägen loggas på servern, aldrig i svaret.
             logger.error("Django får inte läsa %s på filvolymen.", path)
@@ -215,13 +276,7 @@ class StoredFileView(APIView):
             )
             response["Content-Length"] = str(end - start + 1)
             response["Content-Range"] = f"bytes {start}-{end}/{size}"
-        response["Content-Disposition"] = "inline" if known else "attachment"
-        response["Accept-Ranges"] = "bytes"
-        response["X-Content-Type-Options"] = "nosniff"
-        # Filen får aldrig köra något eller hämta något, och bara frontendens
-        # sidor får rama in den.
-        response["Content-Security-Policy"] = "default-src 'none'; frame-ancestors " + " ".join(settings.CORS_ALLOWED_ORIGINS)
-        response.xframe_options_exempt = True
+        _file_headers(response, known)
         return response
 
     def put(self, request, key: str):

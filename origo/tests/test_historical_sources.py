@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -684,6 +685,186 @@ class GeneralstabFrameTests(SimpleTestCase):
             lantmateriet_kartblad._fit_side([0.0, 100.0, 200.0], [500.0, None, None], "J242-46-1")
 
 
+def _archive_document(raki, **fields):
+    return {"RAKI": raki, **fields}
+
+
+class ArchiveEditionTests(SimpleTestCase):
+    BORGHOLM = [[560822.0, 6343595.8], [620191.4, 6341804.9], [618819.7, 6297314.2], [559475.6, 6299107.1]]
+
+    def _index(self):
+        return {
+            lantmateriet_kartblad.EKONOMISKA: [{"id": "4g5i-1942", "sheet": "4g5i", "order": [1942, 0]}],
+            lantmateriet_kartblad.GENERALSTAB: [
+                {"id": "J243-22-1", "sheet": "J243-22", "corners": self.BORGHOLM, "bbox": [16.0, 56.8, 17.0, 57.2]}
+            ],
+        }
+
+    def test_editions_the_ftp_server_lacks_are_added_on_its_sheets(self):
+        answers = {
+            "J133-4Gx*": [
+                _archive_document("J133-4G5i42", TRAR="1942"),  # on the FTP server
+                _archive_document("J133-4G5i42-1", TRAR="1942"),
+                _archive_document("J133-4G5i77", TRAR="1977"),
+                _archive_document("J133-4G5i77-extra"),  # no sheet's id
+            ],
+            "J243-*": [
+                _archive_document("J243-22-1", TRAR="1874"),  # on the FTP server
+                _archive_document("J243-22-6", TRAR="1933"),
+                _archive_document("J243-22-8", DAAR="1953"),  # no print year
+                _archive_document("J243-22-9"),  # no year at all
+                _archive_document("J243-23-4", TRAR="1930"),  # a sheet the FTP server lacks
+            ],
+        }
+        with mock.patch.object(lantmateriet_kartblad, "_archive"), mock.patch.object(
+            lantmateriet_kartblad, "_archive_search", side_effect=lambda session, series, pattern: answers[pattern]
+        ):
+            found = lantmateriet_kartblad._archive_editions(self._index())
+
+        ekonomiska = found[lantmateriet_kartblad.EKONOMISKA]
+        self.assertEqual(
+            [(e["id"], e["sheet"], e["document"], e["order"]) for e in ekonomiska],
+            [("4g5i-1942-1", "4g5i", "J133-4G5i42-1", [1942, 1]), ("4g5i-1977", "4g5i", "J133-4G5i77", [1977, 0])],
+        )
+        # Torslunda 4G5i: E 1 540 000-1 545 000, N 6 275 000-6 280 000 in RT90.
+        self.assertEqual(ekonomiska[1]["crs"], 3021)
+        self.assertEqual(ekonomiska[1]["corners"], [[1_540_000, 6_280_000], [1_545_000, 6_280_000], [1_545_000, 6_275_000], [1_540_000, 6_275_000]])
+        self.assertEqual(ekonomiska[1]["source"], "archive")
+
+        generalstab = found[lantmateriet_kartblad.GENERALSTAB]
+        self.assertEqual(
+            [(e["id"], e["sheet"], e["years"], e["order"]) for e in generalstab],
+            [("J243-22-6", "J243-22", "1933", [1933, 6]), ("J243-22-8", "J243-22", "1953", [1953, 8])],
+        )
+        self.assertEqual(generalstab[0]["corners"], self.BORGHOLM)
+        self.assertEqual(generalstab[0]["crs"], 3006)
+
+    def test_a_block_with_more_documents_than_an_answer_holds_is_asked_by_rows(self):
+        asked = []
+
+        def search(session, series, pattern):
+            asked.append(pattern)
+            if pattern == "J133-4Gx*":
+                return None
+            return [_archive_document(f"J133-4G{pattern[7]}a50")]
+
+        with mock.patch.object(lantmateriet_kartblad, "_archive_search", side_effect=search):
+            documents = lantmateriet_kartblad._archive_documents(None, lantmateriet_kartblad.EKONOMISKA, "J133-4G")
+
+        self.assertEqual(asked, ["J133-4Gx*"] + [f"J133-4G{digit}x*" for digit in "0123456789"])
+        self.assertEqual(len(documents), 10)
+
+
+def _scan(width, height, frame, outer=None, seed=1):
+    """A synthetic archive scan: paper, an outer frame line, the map's
+    frame line and dense map inside it, labels in the margin."""
+    rng = numpy.random.default_rng(seed)
+    scan = numpy.empty((3, height, width), dtype="uint8")
+    scan[0], scan[1], scan[2] = 240, 225, 180
+    left, top, right, bottom = frame
+    # Dense drawing on the paper: ink in 60 % of the pixels.
+    drawn = rng.random((bottom - top, right - left)) < 0.6
+    map_area = scan[:, top:bottom, left:right]
+    map_area[:, drawn] = rng.integers(60, 160, size=(3, int(drawn.sum())), dtype="uint8")
+    for l, t, r, b in [box for box in (outer, (left - 3, top - 3, right + 3, bottom + 3)) if box]:
+        scan[:, t : t + 3, l:r] = 20
+        scan[:, b - 3 : b, l:r] = 20
+        scan[:, t:b, l : l + 3] = 20
+        scan[:, t:b, r - 3 : r] = 20
+    # Labels in the margin, between the two frames.
+    for x in range(left + 40, right - 40, 90):
+        scan[:, top - 30 : top - 22, x : x + 30] = 50
+    return scan
+
+
+def _dataset(scan):
+    from rasterio.io import MemoryFile
+
+    memory = MemoryFile()
+    dataset = memory.open(driver="GTiff", width=scan.shape[2], height=scan.shape[1], count=3, dtype="uint8")
+    dataset.write(scan)
+    return memory, dataset
+
+
+class ArchiveFrameTests(SimpleTestCase):
+    def test_the_map_is_found_inside_its_line_not_at_the_outer_frame(self):
+        frame = (303, 253, 1700, 1350)
+        memory, source = _dataset(_scan(2000, 1600, frame, outer=(240, 190, 1763, 1413)))
+        with memory, source:
+            corners = lantmateriet_kartblad._archive_frame(source, (1700 - 303) / (1350 - 253), "test")
+        for (col, row), want in zip(corners, [(303, 253), (1700, 253), (1700, 1350), (303, 1350)]):
+            self.assertAlmostEqual(col, want[0], delta=2)
+            self.assertAlmostEqual(row, want[1], delta=2)
+
+    def test_a_frame_of_another_shape_than_the_sheet_is_refused(self):
+        memory, source = _dataset(_scan(2000, 1600, (303, 253, 1700, 1350)))
+        with memory, source, self.assertRaises(lantmateriet_kartblad.SheetError):
+            lantmateriet_kartblad._archive_frame(source, 1.0, "test")
+
+    def test_an_archive_edition_is_placed_by_its_frame_on_the_sheets_corners(self):
+        corners = [[1_540_000, 6_280_000], [1_545_000, 6_280_000], [1_545_000, 6_275_000], [1_540_000, 6_275_000]]
+        sheet = {"id": "4g5i-1977", "source": "archive", "crs": 3021, "corners": corners}
+        memory, source = _dataset(_scan(1800, 1800, (300, 250, 1500, 1450)))
+        with memory, source:
+            crs, transform, window, frame = lantmateriet_kartblad._placement(source, lantmateriet_kartblad.EKONOMISKA, sheet)
+        self.assertEqual(crs.to_epsg(), 3021)
+        for (col, row), (x, y) in zip(frame, corners):
+            east, north = transform * (col, row)
+            self.assertAlmostEqual(east, x, delta=1)
+            self.assertAlmostEqual(north, y, delta=1)
+
+
+@override_settings(CACHES=LOCMEM, LANTMATERIET_HISTORICAL_SHEETS={"FTP_HOST": "ftp", "ROOT": "unused"})
+class ArchiveScanTests(SimpleTestCase):
+    EDITION = {"id": "J243-22-2", "document": "J243-22-2"}
+
+    def setUp(self):
+        caches["geodata"].clear()
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        pause = mock.patch.object(lantmateriet_kartblad, "ARCHIVE_PAUSE", 0)
+        pause.start()
+        self.addCleanup(pause.stop)
+
+    @staticmethod
+    def _pdf(width, height):
+        from rasterio.io import MemoryFile
+
+        with MemoryFile() as memory:
+            with memory.open(driver="JPEG", width=width, height=height, count=3, dtype="uint8") as jpeg:
+                jpeg.write(numpy.full((3, height, width), 200, dtype="uint8"))
+            image = memory.read()
+        return b"%PDF-1.4\n1 0 obj <</Filter /DCTDecode>> stream\n" + image + b"\nendstream\nendobj\n%%EOF"
+
+    def _fetch(self, response):
+        session = mock.Mock()
+        session.get.return_value = response
+        with mock.patch.object(lantmateriet_kartblad, "_archive", return_value=session):
+            lantmateriet_kartblad._archive_scan(self.EDITION, self.folder / "scan.jpg")
+
+    def test_the_logo_sent_for_a_missing_scan_is_not_a_scan(self):
+        response = mock.Mock(content=self._pdf(825, 128))
+        with self.assertRaises(lantmateriet_kartblad.SheetError) as raised:
+            self._fetch(response)
+        self.assertNotIsInstance(raised.exception, lantmateriet_kartblad.SheetFetchError)
+
+    def test_the_jpeg_is_taken_out_of_the_pdf(self):
+        self._fetch(mock.Mock(content=self._pdf(2400, 2100)))
+        import rasterio
+
+        with rasterio.open(self.folder / "scan.jpg") as scan:
+            self.assertEqual((scan.width, scan.height, scan.count), (2400, 2100, 3))
+        self.assertIsNone(caches["geodata"].get(lantmateriet_kartblad.ARCHIVE_TURN_KEY))
+
+    def test_a_server_error_is_tried_again_later(self):
+        import requests
+
+        response = mock.Mock()
+        response.raise_for_status.side_effect = requests.HTTPError(response=mock.Mock(status_code=503))
+        with self.assertRaises(lantmateriet_kartblad.SheetFetchError):
+            self._fetch(response)
+
+
 @override_settings(CACHES=LOCMEM)
 class HistoricalSheetStatusTests(SimpleTestCase):
     def setUp(self):
@@ -751,18 +932,92 @@ class HistoricalSheetStatusTests(SimpleTestCase):
                 lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01), None)
         build.enqueue.assert_called_once_with()
 
+    VIEW = (17.0, 60.0, 17.025, 60.01)  # 7f0a, 7f1a and 7f2a
+
     def test_the_status_queues_the_sheets_in_view_not_stored_yet_once(self):
         self._store("7f0a-1950")
-        caches["geodata"].set(lantmateriet_kartblad._queued_key("ekonomiska", "7f1a-1950"), True)
+        caches["geodata"].set(
+            lantmateriet_kartblad._queued_key("ekonomiska", "7f1a-1950"), {"queued": time.time(), "wanted": None}
+        )
         with mock.patch("origo.tasks.prepare_historical_sheet") as task:
             for _ in range(2):
-                status = lantmateriet_kartblad.view_status("ekonomiska", (17.0, 60.0, 17.025, 60.01), None)
-        task.enqueue.assert_called_once_with("ekonomiska", "7f2a-1950")
+                status = lantmateriet_kartblad.view_status("ekonomiska", self.VIEW, None)
+        task.enqueue.assert_called_once_with("ekonomiska", "7f2a-1950", on_demand=True)
         self.assertEqual(
-            {k: status[k] for k in ("total", "ready", "preparing", "too_many", "failed")},
-            {"total": 3, "ready": 1, "preparing": 2, "too_many": 0, "failed": 0},
+            {k: status[k] for k in ("total", "ready", "preparing", "too_many", "failed", "retrying")},
+            {"total": 3, "ready": 1, "preparing": 2, "too_many": 0, "failed": 0, "retrying": 0},
         )
         self.assertEqual(status["years"], [1950])
+        stored = lantmateriet_kartblad._done_path("ekonomiska", "7f0a-1950").stat().st_mtime
+        self.assertEqual(status["stored"], stored)
+
+    def test_a_sheet_queued_so_long_ago_that_its_task_died_is_queued_again(self):
+        key = lantmateriet_kartblad._queued_key("ekonomiska", "7f1a-1950")
+        caches["geodata"].set(key, {"queued": time.time() - lantmateriet_kartblad.QUEUED_SECONDS - 1, "wanted": 0})
+        with mock.patch("origo.tasks.prepare_historical_sheet") as task:
+            lantmateriet_kartblad.view_status("ekonomiska", self.VIEW, None)
+        self.assertIn(mock.call("ekonomiska", "7f1a-1950", on_demand=True), task.enqueue.call_args_list)
+
+    def test_a_sheet_whose_fetch_failed_is_not_queued_until_it_is_retried(self):
+        caches["geodata"].set(lantmateriet_kartblad._retry_key("ekonomiska", "7f1a-1950"), "down")
+        with mock.patch("origo.tasks.prepare_historical_sheet") as task:
+            status = lantmateriet_kartblad.view_status("ekonomiska", self.VIEW, None)
+        self.assertNotIn(mock.call("ekonomiska", "7f1a-1950", on_demand=True), task.enqueue.call_args_list)
+        self.assertEqual((status["retrying"], status["preparing"]), (1, 2))
+
+    def test_a_sheet_marked_unreadable_long_ago_is_tried_again(self):
+        path = lantmateriet_kartblad._failed_path("ekonomiska", "7f1a-1950")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("SheetError: frame", "utf-8")
+        self.assertTrue(lantmateriet_kartblad._failed("ekonomiska", "7f1a-1950"))
+        old = time.time() - lantmateriet_kartblad.FAILED_SECONDS - 1
+        os.utime(path, (old, old))
+        self.assertFalse(lantmateriet_kartblad._failed("ekonomiska", "7f1a-1950"))
+
+    def test_a_view_s_sheet_is_not_prepared_when_no_view_shows_it_any_longer(self):
+        key = lantmateriet_kartblad._queued_key("ekonomiska", "7f1a-1950")
+        caches["geodata"].set(key, {"queued": time.time(), "wanted": time.time() - 1})
+        with mock.patch.object(lantmateriet_kartblad, "_fetch_copy") as fetch:
+            self.assertFalse(lantmateriet_kartblad.prepare_sheet("ekonomiska", "7f1a-1950", on_demand=True))
+        fetch.assert_not_called()
+        self.assertIsNone(caches["geodata"].get(key))
+
+    def test_a_failed_fetch_is_tried_again_later_and_an_unreadable_scan_is_marked(self):
+        cache = caches["geodata"]
+        fetch_error = lantmateriet_kartblad.SheetFetchError("down")
+        with mock.patch.object(lantmateriet_kartblad, "_fetch_copy", side_effect=fetch_error):
+            with self.assertRaises(lantmateriet_kartblad.SheetFetchError):
+                lantmateriet_kartblad.prepare_sheet("ekonomiska", "7f1a-1950")
+        self.assertTrue(cache.get(lantmateriet_kartblad._retry_key("ekonomiska", "7f1a-1950")))
+        self.assertFalse(lantmateriet_kartblad._failed_path("ekonomiska", "7f1a-1950").exists())
+        with mock.patch.object(lantmateriet_kartblad, "_fetch_copy", side_effect=MemoryError()):
+            with self.assertRaises(MemoryError):
+                lantmateriet_kartblad.prepare_sheet("ekonomiska", "7f2a-1950")
+        self.assertTrue(cache.get(lantmateriet_kartblad._retry_key("ekonomiska", "7f2a-1950")))
+        self.assertFalse(lantmateriet_kartblad._failed_path("ekonomiska", "7f2a-1950").exists())
+        unreadable = lantmateriet_kartblad.SheetError("no frame")
+        with mock.patch.object(lantmateriet_kartblad, "_fetch_copy", side_effect=unreadable):
+            with self.assertRaises(lantmateriet_kartblad.SheetError):
+                lantmateriet_kartblad.prepare_sheet("ekonomiska", "7f3a-1950")
+        self.assertTrue(lantmateriet_kartblad._failed("ekonomiska", "7f3a-1950"))
+
+    def test_the_index_is_read_by_one_task_at_a_time(self):
+        caches["geodata"].add(lantmateriet_kartblad.INDEX_BUILDING_KEY, True)
+        with mock.patch.object(lantmateriet_kartblad, "_read_index") as read:
+            self.assertIsNone(lantmateriet_kartblad.refresh_index())
+        read.assert_not_called()
+
+    def test_leftovers_of_a_task_that_died_are_removed_but_not_running_work(self):
+        old_fetch = self.root / "ekonomiska" / "tmpabc"
+        old_tiles = self.root / "ekonomiska" / "tiles" / ".7f1a-1950-0123"
+        running = self.root / "ekonomiska" / "tmpnew"
+        for folder in (old_fetch, old_tiles, running):
+            folder.mkdir(parents=True)
+        old = time.time() - 2 * 24 * 60 * 60
+        for folder in (old_fetch, old_tiles):
+            os.utime(folder, (old, old))
+        self.assertEqual(lantmateriet_kartblad.remove_leftovers(), 2)
+        self.assertEqual([old_fetch.exists(), old_tiles.exists(), running.exists()], [False, False, True])
 
     def test_a_view_with_too_many_sheets_not_stored_queues_none(self):
         self._store("7f0a-1950")

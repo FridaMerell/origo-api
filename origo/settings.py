@@ -364,6 +364,9 @@ REST_FRAMEWORK = {
         # single items (a place, a sheet, a site) come several at a time.
         "historical-areas": "60/min",
         "historical-items": "240/min",
+        # The sheet status: one at each pan and a few while sheets are
+        # prepared, read from the volume only.
+        "historical-status": "120/min",
         # One map view asks for 20-40 orthophoto tiles at once.
         "historical-tiles": "900/min",
     },
@@ -768,6 +771,12 @@ LANTMATERIET_HISTORICAL_SHEETS = {
     # Every edition within this distance of a house is fetched and cut into
     # tiles in the background, before anyone looks at the map.
     "PRELOAD_RADIUS_METRES": float(os.environ.get("HISTORICAL_SHEETS_PRELOAD_RADIUS_METRES", "10000")),
+    # Historiska kartor: the editions the FTP server lacks (Generalstabskartan
+    # after the first print, most of Ekonomiska kartan's later editions),
+    # one scan a request, one request at a time. No key.
+    "ARCHIVE_URL": os.environ.get("HISTORISKA_KARTOR_URL", "https://historiskakartor.lantmateriet.se"),
+    "ARCHIVE_USER_AGENT": os.environ.get("HISTORISKA_KARTOR_USER_AGENT", "origo"),
+    "ARCHIVE_TIMEOUT": float(os.environ.get("HISTORISKA_KARTOR_TIMEOUT", "120")),
 }
 
 # RAÄ's view service for remains: the register's facts for one remain (RAÄ

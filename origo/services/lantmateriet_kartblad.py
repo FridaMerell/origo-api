@@ -16,9 +16,14 @@ demand: the view's status queues the editions it shows that are not stored
 yet, at most ``MAX_ON_DEMAND`` at a time, so a view zoomed far out queues
 nothing until it is zoomed in.
 
-Editions (verified live, December 2026): Ekonomiska kartan has 2-4 editions
-of 334 of its 11 573 sheets, all kept, one file each; Häradsekonomiska
-kartan and Generalstabskartan have one scan a sheet. An edition is the unit
+Editions (verified live, December 2026): on the FTP server Ekonomiska
+kartan has 2-4 editions of 334 of its 11 573 sheets, one file each;
+Häradsekonomiska kartan and Generalstabskartan have one scan a sheet.
+Lantmäteriet's archive Historiska kartor has the later editions too
+(Borgholm, J243-22: 1874, 1933, 1953; Torslunda, 4G5i: 1942 twice, 1977):
+its editions of the FTP server's sheets are added to the index, fetched
+from it one request at a time, and placed by the map's frame in the scan
+(``_archive_frame``) on the FTP sheet's corners. An edition is the unit
 that is stored; a view picks, per sheet, the newest edition not after the
 chosen year (else the sheet's oldest).
 Ekonomiska kartan's folder Norrlands_inland (double sheets, no world file)
@@ -47,6 +52,7 @@ The index of every series is built by a background task
 (``origo.tasks.refresh_historical_sheet_index``) and kept as a JSON file.
 """
 
+import contextlib
 import ftplib
 import json
 import math
@@ -56,6 +62,7 @@ import shutil
 import struct
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterator
@@ -95,12 +102,25 @@ MIN_ZOOM = {HARAD: 11, EKONOMISKA: 11, GENERALSTAB: 9}
 MAX_ZOOM = {HARAD: 15, EKONOMISKA: 15, GENERALSTAB: 13}
 HALF_WORLD = 20037508.342789244
 WEBP_QUALITY = 82
-# The index's layout; an index of another layout is read again.
-INDEX_VERSION = 2
+# The index's layout; an index of another layout is read again. 3: the
+# editions from Historiska kartor, Generalstabskartan grouped by sheet.
+INDEX_VERSION = 3
 # A queued edition is shown as being prepared for at most this long, also
-# if the worker never runs the task; then the next preload queues it again.
-QUEUED_SECONDS = 24 * 60 * 60
+# if the worker never runs the task (it died mid-sheet); then it is queued
+# again.
+QUEUED_SECONDS = 3 * 60 * 60
+# A view's edition is prepared only while a view has shown it this recently:
+# the status is asked at most every two minutes while sheets are prepared,
+# and a sheet panned past is not fetched.
+WANTED_SECONDS = 6 * 60
+# After a failed fetch (or another error that may pass: a full disk, too
+# little memory) the edition is not queued again for this long.
+RETRY_SECONDS = 30 * 60
+# A scan that could not be read is tried again after this long: the reading
+# may have been improved since.
+FAILED_SECONDS = 30 * 24 * 60 * 60
 INDEX_QUEUED_SECONDS = 60 * 60
+INDEX_BUILDING_KEY = "kartblad:index-building"
 # A view queues the editions it shows only when at most this many of them
 # are not stored yet: a phone at zoom 12-13 or a desktop at zoom 13 over
 # Ekonomiska kartan's 5 km sheets.
@@ -176,8 +196,22 @@ def is_ready(series: str, edition_id: str) -> bool:
     return count > 0 and lowest <= MIN_ZOOM[series]
 
 
+def _failed(series: str, edition_id: str) -> bool:
+    """Marked unreadable within FAILED_SECONDS."""
+    try:
+        return _failed_path(series, edition_id).stat().st_mtime > time.time() - FAILED_SECONDS
+    except FileNotFoundError:
+        return False
+
+
 def _queued_key(series: str, edition_id: str) -> str:
+    """Set while the edition is queued: {"queued": when, "wanted": until when
+    a view wants it, or None for a preload, which is prepared regardless}."""
     return f"kartblad:queued:{series}:{edition_id}"
+
+
+def _retry_key(series: str, edition_id: str) -> str:
+    return f"kartblad:retry:{series}:{edition_id}"
 
 
 # --- FTP ---------------------------------------------------------------------
@@ -206,6 +240,9 @@ def _download(ftp: ftplib.FTP, remote: str, local: Path) -> None:
         with open(local, "wb") as file:
             ftp.retrbinary(f"RETR {remote}", file.write)
     except (OSError, ftplib.Error) as exc:
+        # No empty or half file is left: GDAL would read an empty .TAB
+        # beside a scan as its georeference.
+        local.unlink(missing_ok=True)
         raise SheetFetchError(f"Lantmäteriet's FTP server could not send {remote}.") from exc
 
 
@@ -291,11 +328,14 @@ def _indexed_sheets(ftp: ftplib.FTP, root: str, parts: tuple[str, ...]) -> list[
             if not corners or not match:
                 continue
             years = next((value for key, value in record.items() if re.fullmatch(r"\d{4}(-\d{4})?", value)), "")
-            # One scan a sheet (verified live): the edition is the sheet.
+            # One scan a sheet on the FTP server (verified live). Häradsekonomiska
+            # kartan's number is the sheet's; Generalstabskartan's ends in its
+            # print (J243-22-1, the sheet J243-22), whose later prints come
+            # from Historiska kartor.
             sheets.append(
                 {
                     "id": number,
-                    "sheet": number,
+                    "sheet": number.rsplit("-", 1)[0] if root == GENERALSTAB_ROOT else number,
                     "years": years,
                     "order": [int(years[:4]) if years else 0, 0],
                     "path": f"{directory}/{number}/{match[1]}_{match[2]}_0.tif",
@@ -332,8 +372,181 @@ def _ekonomiska_sheets(ftp: ftplib.FTP) -> list[dict[str, Any]]:
     return editions
 
 
-def refresh_index() -> dict[str, int]:
-    """Read every series' editions from the FTP server and store the index."""
+# Historiska kartor (verified live, December 2026). Its search takes a
+# document id with a wildcard: J133-4Gx* finds every edition in Ekonomiska
+# kartan's block 4G (252; J133-4G* finds far more than the block), J133-4G5x*
+# its row 5 (27), and J243-* every print of Generalstabskartan's southern
+# sheets (281; J243-x* finds none). One answer holds at most ARCHIVE_PAGE
+# documents.
+ARCHIVE_SERIES = {EKONOMISKA: "Ekonomiska kartan", GENERALSTAB: "Generalstabskartan"}
+ARCHIVE_PAGE = 1000
+ARCHIVE_PAUSE = 1.0  # seconds between two requests to Historiska kartor
+# J133-4G5i42-1: block 4G, sheet 5i, printed 1942, second print that year.
+ARCHIVE_EKONOMISKA = re.compile(r"^J133-(\d+)([A-Z])(\d)([a-j])(\d\d)(-\d+)?$")
+ARCHIVE_GENERALSTAB = re.compile(r"^(J\d+-\d+)-(\d+)$")
+
+
+ARCHIVE_TURN_KEY = "kartblad:archive-turn"
+
+
+@contextlib.contextmanager
+def _archive_turn() -> Iterator[None]:
+    """One request to Historiska kartor at a time from every worker, with
+    ARCHIVE_PAUSE between them; a worker waits its turn."""
+    cache = caches["geodata"]
+    timeout = float(_config().get("ARCHIVE_TIMEOUT", 120))
+    waited_until = time.monotonic() + 2 * timeout + 60
+    token = uuid.uuid4().hex
+    while not cache.add(ARCHIVE_TURN_KEY, token, timeout=int(timeout) + 30):
+        if time.monotonic() > waited_until:
+            raise SheetFetchError("Historiska kartor is busy with other requests from here.")
+        time.sleep(2)
+    try:
+        yield
+        time.sleep(ARCHIVE_PAUSE)
+    finally:
+        if cache.get(ARCHIVE_TURN_KEY) == token:
+            cache.delete(ARCHIVE_TURN_KEY)
+
+
+def _archive() -> Any:
+    import requests
+
+    session = requests.Session()
+    session.headers["User-Agent"] = _config().get("ARCHIVE_USER_AGENT", "origo")
+    return session
+
+
+def _archive_url(path: str) -> str:
+    return _config().get("ARCHIVE_URL", "https://historiskakartor.lantmateriet.se").rstrip("/") + path
+
+
+def _archive_search(session: Any, series: str, pattern: str) -> list[dict[str, str]] | None:
+    """The documents whose id matches the pattern, each as its fields (RAKI,
+    TRAR, ...); None when they are more than one answer holds."""
+    import requests
+
+    body = {"documentgroups": [{"name": ARCHIVE_SERIES[series], "documents": [{"id": pattern}]}], "scanned": True}
+    try:
+        with _archive_turn():
+            response = session.post(
+                _archive_url("/data/search-service/RAK/metadata/searchbody"),
+                params={"firstMatch": 1, "pageSize": ARCHIVE_PAGE},
+                json=body,
+                timeout=_config().get("ARCHIVE_TIMEOUT", 120),
+            )
+        response.raise_for_status()
+        answer = response.json()
+    except (requests.RequestException, ValueError) as error:
+        raise SheetFetchError(f"Historiska kartor did not answer the search {pattern}: {error}") from error
+    if answer.get("totalMatches", 0) > len(answer.get("documents") or []):
+        return None
+    return [
+        {field["name"]: field.get("text", "") for field in document.get("paragraphs", [])}
+        for document in answer.get("documents") or []
+    ]
+
+
+def _archive_documents(session: Any, series: str, prefix: str, depth: int = 0) -> list[dict[str, str]]:
+    """Every document whose id begins with the prefix; a prefix with more
+    than one answer holds is asked a digit further in (a block's rows)."""
+    found = _archive_search(session, series, f"{prefix}x*")
+    if found is not None:
+        return found
+    if depth >= 2:
+        raise SheetError(f"Historiska kartor has more than {ARCHIVE_PAGE} documents {prefix}*.")
+    documents = []
+    for digit in "0123456789":
+        documents.extend(_archive_documents(session, series, prefix + digit, depth + 1))
+    return documents
+
+
+def _archive_year(fields: dict[str, str]) -> int | None:
+    """The year printed; some prints have only the map's date (J243-101-1)."""
+    for name in ("TRAR", "DAAR", "BFAR"):
+        match = re.match(r"\d{4}", fields.get(name, ""))
+        if match:
+            return int(match[0])
+    return None
+
+
+def _archive_editions(index: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    """The editions Historiska kartor has and the FTP server has not, of the
+    sheets the FTP server has: their place is the FTP sheet's."""
+    session = _archive()
+    found: dict[str, list[dict[str, Any]]] = {EKONOMISKA: [], GENERALSTAB: []}
+    known = {series: {edition["id"] for edition in index[series]} for series in found}
+
+    blocks = sorted({re.match(r"\d+[a-z]", edition["sheet"])[0].upper() for edition in index[EKONOMISKA]})
+    for block in blocks:
+        for fields in _archive_documents(session, EKONOMISKA, f"J133-{block}"):
+            match = ARCHIVE_EKONOMISKA.match(fields.get("RAKI", ""))
+            if not match:
+                continue
+            number, block_letter, digit, sheet_letter, yy, extra = match.groups()
+            sheet_id = f"{number}{block_letter.lower()}{digit}{sheet_letter}"
+            edition_id = f"{sheet_id}-19{yy}{extra or ''}"
+            if edition_id in known[EKONOMISKA]:
+                continue
+            known[EKONOMISKA].add(edition_id)
+            west = 1_200_000 + 50_000 * (ord(block_letter.lower()) - ord("a")) + 5_000 * (ord(sheet_letter) - ord("a"))
+            south = 6_050_000 + 50_000 * int(number) + 5_000 * int(digit)
+            found[EKONOMISKA].append(
+                {
+                    "id": edition_id,
+                    "sheet": sheet_id,
+                    "years": f"19{yy}",
+                    "order": [1900 + int(yy), int(extra[1:]) if extra else 0],
+                    "source": "archive",
+                    "document": fields["RAKI"],
+                    "crs": 3021,
+                    "corners": [[west, south + 5_000], [west + 5_000, south + 5_000], [west + 5_000, south], [west, south]],
+                    "bbox": _wgs84_bbox("EPSG:3021", [west, west + 5_000], [south, south + 5_000]),
+                }
+            )
+
+    sheets = {edition["sheet"]: edition for edition in index[GENERALSTAB]}
+    for prefix in sorted({sheet.split("-")[0] for sheet in sheets}):
+        documents = _archive_search(session, GENERALSTAB, f"{prefix}-*")
+        if documents is None:
+            raise SheetError(f"Historiska kartor has more than {ARCHIVE_PAGE} documents {prefix}-*.")
+        for fields in documents:
+            match = ARCHIVE_GENERALSTAB.match(fields.get("RAKI", ""))
+            year = _archive_year(fields)
+            if not match or match[1] not in sheets or year is None or match[0] in known[GENERALSTAB]:
+                continue
+            known[GENERALSTAB].add(match[0])
+            sheet = sheets[match[1]]
+            found[GENERALSTAB].append(
+                {
+                    "id": match[0],
+                    "sheet": match[1],
+                    "years": str(year),
+                    "order": [year, int(match[2])],
+                    "source": "archive",
+                    "document": match[0],
+                    "crs": 3006,
+                    "corners": sheet["corners"],
+                    "bbox": sheet["bbox"],
+                }
+            )
+    return found
+
+
+def refresh_index() -> dict[str, int] | None:
+    """Read every series' editions from the FTP server and store the index.
+    None, reading nothing, while another task reads it: it is read by one
+    task at a time (the monthly chain, the map's build, a preload)."""
+    cache = caches["geodata"]
+    if not cache.add(INDEX_BUILDING_KEY, True, timeout=INDEX_QUEUED_SECONDS):
+        return None
+    try:
+        return _read_index()
+    finally:
+        cache.delete(INDEX_BUILDING_KEY)
+
+
+def _read_index() -> dict[str, int]:
     ftp = _ftp()
     try:
         index: dict[str, Any] = {
@@ -343,6 +556,8 @@ def refresh_index() -> dict[str, int]:
         }
     finally:
         ftp.close()
+    for series, editions in _archive_editions(index).items():
+        index[series].extend(editions)
     for editions in index.values():
         editions.sort(key=lambda edition: (edition["sheet"], edition["order"]))
     index["version"] = INDEX_VERSION
@@ -527,14 +742,239 @@ def _frame_corners(source: Any, sheet_id: str) -> list[tuple[float, float]]:
             found = [None if p is None else depth - 1 - p for p in found]
         sides[side] = _fit_side(along, found, sheet_id)
 
+    return _where_sides_meet(sides)
+
+
+def _where_sides_meet(sides: dict[str, tuple[float, float]]) -> list[tuple[float, float]]:
+    """The north-west, north-east, south-east and south-west corner where a
+    frame's four sides meet, in pixels (column, row). A vertical side is
+    col = m · row + c, a horizontal one row = m · col + c."""
+
     def corner(vertical: str, horizontal: str) -> tuple[float, float]:
-        # vertical side: col = mv · row + cv; horizontal side: row = mh · col + ch
         mv, cv = sides[vertical]
         mh, ch = sides[horizontal]
         col = (mv * ch + cv) / (1 - mv * mh)
         return col, mh * col + ch
 
     return [corner("left", "top"), corner("right", "top"), corner("right", "bottom"), corner("left", "bottom")]
+
+
+# Scans from Historiska kartor (verified on four, December 2026: Ekonomiska
+# kartan 4G5i42-1 and 4G5i77, Generalstabskartan J243-22-1 and J243-22-6)
+# show the whole paper: the map, a frame or two, coordinate bands, a legend
+# beside the map on some editions, the margin. The map's side is where the
+# drawing begins: a straight line with a sheet of map on its inner side and
+# paper (a band, labels, the margin) on its outer one. It is a thin line on
+# Ekonomiska kartan, the inner edge of a thick frame on Generalstabskartan,
+# or the edge of the aerial photograph on the 1940s Ekonomiska kartan. Which
+# of the straight lines found is the map is settled by the sheet's shape:
+# later editions cover the same sheet (Borgholm 1874 and 1933: 59.4 by
+# 44.5 km, 1.33 wide for 1 high, as the index rectangle), also where the map
+# is printed beyond it (Öland's coast east of the sheet's right side).
+ARCHIVE_SAMPLES = 16
+# A side is sought from 10 to 90 % along the edge and taken through at least
+# 40 % of the samples: where the map is printed beyond the sheet (Öland's
+# north coast on Borgholm), its side is drawn only along part of the edge.
+ARCHIVE_ALONG = (0.1, 0.9)
+ARCHIVE_SUPPORT = 0.4
+ARCHIVE_SAMPLE_ROWS = 48  # rows in one sample: few enough that a slightly turned line stays in a pixel
+ARCHIVE_SEARCH = 0.25  # how deep into the scan, from each edge, the map's side is sought
+ARCHIVE_INK = 28  # a pixel this far from the paper's colour in any channel is drawn on
+ARCHIVE_LINE = 45  # a line is this much darker than the paper in every row of a sample
+ARCHIVE_GAP = 4  # pixels skipped beside a line (its blurred edge) before its sides are weighed
+ARCHIVE_BAND = 0.006  # the width over which the drawing's edge is smoothed, as a share of the scan's side
+# The band weighed on each side of a line: narrower than the gap between a
+# frame's two lines (17 px on Borgholm 1874), so that the inner line is not
+# taken for map seen from the outer one.
+ARCHIVE_WEIGH = 0.0015
+ARCHIVE_TOLERANCE = 3  # pixels a sample may stray from a side's fitted line
+# How far the frame's shape may be from the sheet's: the paper has shrunk
+# a little, not evenly (Borgholm 1874: 1.4 %).
+ARCHIVE_ASPECT = 0.025
+# How far a side's own slope may be from the scan's turn (~0.35°): a side
+# drawn along part of the edge is fitted less steadily (0.004 seen).
+ARCHIVE_SKEW = 0.006
+ARCHIVE_PARALLEL = 0.002  # two lines this close in slope run side by side
+ARCHIVE_SIZE = 0.6  # the map is at least this share of the scan's width and height
+
+
+def _paper(source: Any) -> Any:
+    """The paper's colour: the median of the margin, 1-8 % in from each edge,
+    without the white the scanner shows around the paper (Borgholm 1874) and
+    without what is drawn dark there."""
+    import numpy
+    from rasterio.windows import Window
+
+    width, height = source.width, source.height
+    inner, outer = int(min(width, height) * 0.01), int(min(width, height) * 0.08)
+    windows = [
+        Window(inner, height // 3, outer - inner, height // 3),
+        Window(width - outer, height // 3, outer - inner, height // 3),
+        Window(width // 3, inner, width // 3, outer - inner),
+        Window(width // 3, height - outer, width // 3, outer - inner),
+    ]
+    pixels = numpy.concatenate([source.read([1, 2, 3], window=w).reshape(3, -1) for w in windows], axis=1)
+    paper = pixels[:, (pixels.min(axis=0) <= 236) & (pixels.max(axis=0) >= 120)]
+    return numpy.median(paper if paper.shape[1] >= pixels.shape[1] // 10 else pixels, axis=1)
+
+
+def _side_candidates(block: Any, paper: Any, band: int) -> list[tuple[int, float]]:
+    """Where a map may begin in one sample, counted from the scan's edge, with
+    how much more is drawn on its inner side than on its outer one. block:
+    (3, rows, depth), depth counted from the scan's edge inward."""
+    import numpy
+
+    pixels = block.astype("int16")
+    ink = (numpy.abs(pixels - paper[:, None, None]).max(axis=0) > ARCHIVE_INK).mean(axis=0)
+    dark = int(paper.max()) - pixels.max(axis=0)
+    # A line turned a little in the scan moves a pixel within a sample.
+    widened = numpy.maximum(dark, numpy.maximum(numpy.roll(dark, 1, axis=1), numpy.roll(dark, -1, axis=1)))
+    line = widened.min(axis=0) > ARCHIVE_LINE
+    depth = ink.size
+    # (where the map would begin, where its outer side ends, whether it is a line)
+    starts: list[tuple[int, int, bool]] = []
+    runs = numpy.flatnonzero(numpy.diff(numpy.concatenate([[0], line.astype("int8"), [0]])))
+    for begin, end in zip(runs[::2], runs[1::2]):
+        # Dark all the way in is a dark map (the fields of Ekonomiska kartan
+        # 1977), not a line: its beginning is found as the drawing's edge.
+        if end - begin > band:
+            continue
+        # The widening added a pixel on either side of the line.
+        starts.append((int(end) - 1, int(begin) + 1, True))
+    # Where the drawing itself begins, without a line: the aerial photograph,
+    # a dark map. Not where a line's inner side is: the line is the side.
+    smooth = numpy.convolve(ink, numpy.ones(band) / band, mode="same")
+    lines = [start for start, _, _ in starts]
+    for edge in numpy.flatnonzero((smooth[:-1] < 0.5) & (smooth[1:] >= 0.5)) + 1:
+        if not any(abs(edge - start) <= band for start in lines):
+            starts.append((int(edge), int(edge), False))
+    found = []
+    weigh = max(int(band * ARCHIVE_WEIGH / ARCHIVE_BAND), 6)
+    for start, outer, is_line in starts:
+        inside = ink[start + ARCHIVE_GAP : start + ARCHIVE_GAP + weigh]
+        outside = ink[max(outer - ARCHIVE_GAP - weigh, 0) : max(outer - ARCHIVE_GAP, 0)]
+        # Paper must lie outside: not the scan's own edge.
+        if inside.size < weigh or outside.size < weigh:
+            continue
+        score = float(inside.mean()) - float(outside.mean())
+        # A line is kept also where the map inside it is pale (land on
+        # Generalstabskartan, the sea): the sheet's shape settles it. An
+        # edge of drawing without a line only where the drawing is dense.
+        if is_line or score > 0.3:
+            found.append((start, max(score, 0.0)))
+    return found
+
+
+def _side_lines(along: list[float], candidates: list[list[tuple[int, float]]]) -> list[tuple[float, float, float, list]]:
+    """The straight lines through the samples' candidates: (slope, offset,
+    mean score, the samples' points on it), each through at least
+    ARCHIVE_SUPPORT of the samples."""
+    import numpy
+
+    needed = int(numpy.ceil(len(along) * ARCHIVE_SUPPORT))
+    lines: list[tuple[float, float, float, list]] = []
+    for i in range(len(along)):
+        for j in range(i + len(along) // 3, len(along)):
+            for p, _ in candidates[i]:
+                for q, _ in candidates[j]:
+                    slope = (q - p) / (along[j] - along[i])
+                    if abs(slope) > 0.02:
+                        continue
+                    points, scores = [], []
+                    for a, found in zip(along, candidates):
+                        expected = p + slope * (a - along[i])
+                        near = [(abs(c - expected), c, s) for c, s in found if abs(c - expected) <= ARCHIVE_TOLERANCE]
+                        if near:
+                            _, c, s = min(near)
+                            points.append((a, c))
+                            scores.append(s)
+                    if len(points) < needed:
+                        continue
+                    fitted = numpy.polyfit([a for a, _ in points], [c for _, c in points], 1)
+                    middle = fitted[0] * along[len(along) // 2] + fitted[1]
+                    if any(abs(m * along[len(along) // 2] + c - middle) <= 2 * ARCHIVE_TOLERANCE for m, c, _, _ in lines):
+                        continue
+                    lines.append((float(fitted[0]), float(fitted[1]), float(numpy.mean(scores)), points))
+    return lines
+
+
+def _archive_frame(source: Any, aspect: float, sheet_id: str) -> list[tuple[float, float]]:
+    """The map's north-west, north-east, south-east and south-west corner in
+    a scan from Historiska kartor, in pixels (column, row). aspect: the
+    sheet's width over its height on the ground."""
+    import itertools
+    import math
+
+    import numpy
+    from rasterio.windows import Window
+
+    width, height = source.width, source.height
+    paper = _paper(source)
+    lines: dict[str, list[tuple[float, float, float, list]]] = {}
+    for side in ("left", "right", "top", "bottom"):
+        vertical = side in ("left", "right")
+        length, depth = (height, width) if vertical else (width, height)
+        reach = int(depth * ARCHIVE_SEARCH)
+        start = depth - reach if side in ("right", "bottom") else 0
+        window = Window(start, 0, reach, height) if vertical else Window(0, start, width, reach)
+        strip = source.read([1, 2, 3], window=window)
+        if not vertical:
+            strip = strip.transpose(0, 2, 1)  # rows along the edge, columns inward
+        if side in ("right", "bottom"):
+            strip = strip[:, :, ::-1]  # count from the scan's edge inward
+        band = max(int(depth * ARCHIVE_BAND), 8)
+        along = [float(a) for a in numpy.linspace(length * ARCHIVE_ALONG[0], length * ARCHIVE_ALONG[1], ARCHIVE_SAMPLES).astype(int)]
+        half = ARCHIVE_SAMPLE_ROWS // 2
+        candidates = [_side_candidates(strip[:, int(a) - half : int(a) + half], paper, band) for a in along]
+        found = _side_lines(along, candidates)
+        # Of lines side by side (Generalstabskartan's two thin lines, 17 px
+        # apart on Borgholm 1874 and 1933) the map begins at the inner one.
+        middle = along[len(along) // 2]
+        found = [
+            line
+            for line in found
+            if not any(
+                abs(other[0] - line[0]) <= ARCHIVE_PARALLEL
+                and 0 < other[0] * middle + other[1] - (line[0] * middle + line[1]) <= band
+                for other in found
+            )
+        ]
+        if side in ("right", "bottom"):
+            # Counted from the far edge: col = depth - 1 - (m · row + c).
+            found = [(-m, depth - 1 - c, s, [(a, depth - 1 - p) for a, p in points]) for m, c, s, points in found]
+        # The best of a side: the map's side is among them.
+        lines[side] = sorted(found, key=lambda line: -line[2])[:8]
+        if not lines[side]:
+            raise SheetError(f"No side of the map of sheet {sheet_id} was found on its {side}.")
+
+    best: tuple[float, list[tuple[float, float]]] | None = None
+    for left, right, top, bottom in itertools.product(lines["left"], lines["right"], lines["top"], lines["bottom"]):
+        # The scan is turned as a whole: a vertical side col = t · row + c, a
+        # horizontal one row = -t · col + c. A side's own slope, fitted
+        # through a few samples, is less sure than the four together: each
+        # side takes the scan's turn, placed through its samples' points.
+        turn = float(numpy.median([left[0], right[0], -top[0], -bottom[0]]))
+        slopes = {"left": turn, "right": turn, "top": -turn, "bottom": -turn}
+        chosen = dict(zip(("left", "right", "top", "bottom"), (left, right, top, bottom)))
+        if any(abs(chosen[name][0] - slopes[name]) > ARCHIVE_SKEW for name in chosen):
+            continue
+        sides = {
+            name: (slopes[name], float(numpy.median([p - slopes[name] * a for a, p in points])))
+            for name, (_, _, _, points) in chosen.items()
+        }
+        nw, ne, se, sw = _where_sides_meet(sides)
+        across = (math.dist(nw, ne) + math.dist(sw, se)) / 2
+        down = (math.dist(nw, sw) + math.dist(ne, se)) / 2
+        if across < width * ARCHIVE_SIZE or down < height * ARCHIVE_SIZE:
+            continue
+        if abs(across / down / aspect - 1) > ARCHIVE_ASPECT:
+            continue
+        score = left[2] + right[2] + top[2] + bottom[2]
+        if best is None or score > best[0]:
+            best = (score, [nw, ne, se, sw])
+    if best is None:
+        raise SheetError(f"No frame of the shape of sheet {sheet_id} was found.")
+    return best[1]
 
 
 def _placement(source: Any, series: str, sheet: dict[str, Any]) -> tuple[Any, Any, Any, list | None]:
@@ -546,7 +986,7 @@ def _placement(source: Any, series: str, sheet: dict[str, Any]) -> tuple[Any, An
     from rasterio.windows import Window
 
     whole = Window(0, 0, source.width, source.height)
-    if series in (HARAD, GENERALSTAB):
+    if series in (HARAD, GENERALSTAB) or sheet.get("source") == "archive":
         if series == HARAD:
             # The scan is the sheet edge to edge.
             window, frame = whole, None
@@ -554,7 +994,12 @@ def _placement(source: Any, series: str, sheet: dict[str, Any]) -> tuple[Any, An
         else:
             # Only the map inside the frame is kept; the margin is cut away
             # and what is left of it outside the (slightly turned) frame masked.
-            corners = _frame_corners(source, sheet["id"])
+            if sheet.get("source") == "archive":
+                nw, ne, se, sw = sheet["corners"]
+                aspect = (math.dist(nw, ne) + math.dist(sw, se)) / (math.dist(nw, sw) + math.dist(ne, se))
+                corners = _archive_frame(source, aspect, sheet["id"])
+            else:
+                corners = _frame_corners(source, sheet["id"])
             left = max(0, int(min(c for c, _ in corners)))
             top = max(0, int(min(r for _, r in corners)))
             right = min(source.width, int(max(c for c, _ in corners)) + 1)
@@ -565,7 +1010,7 @@ def _placement(source: Any, series: str, sheet: dict[str, Any]) -> tuple[Any, An
             GroundControlPoint(row=row, col=col, x=x, y=y)
             for (col, row), (x, y) in zip(pixels, sheet["corners"])
         ]
-        return CRS.from_epsg(3006), from_gcps(gcps), window, frame
+        return CRS.from_epsg(sheet.get("crs", 3006)), from_gcps(gcps), window, frame
     if source.transform.is_identity:
         raise SheetError(f"Sheet {sheet['id']} has no georeference.")
     # The world file gives the transform but no CRS: Ekonomiska kartan is RT90.
@@ -622,10 +1067,66 @@ def _write_copy(source_path: Path, target: Path, series: str, sheet: dict[str, A
                 copy.build_overviews([2, 4, 8, 16, 32], Resampling.average)
 
 
+# Historiska kartor sends a scan as a PDF holding one JPEG (verified live:
+# 6450 × 6146 px for Ekonomiska kartan, 8026 × 6218 for Generalstabskartan);
+# for a document it has no scan of, a PDF with its logo (825 × 128).
+ARCHIVE_MIN_SIDE = 2000
+
+
+def _archive_scan(edition: dict[str, Any], local: Path) -> None:
+    """Fetch the edition's scan from Historiska kartor as a JPEG file."""
+    import requests
+
+    try:
+        with _archive_turn():
+            response = _archive().get(
+                _archive_url("/data/image-service/document.pdf"),
+                params={"archive": "rak2", "id": edition["document"]},
+                timeout=_config().get("ARCHIVE_TIMEOUT", 120),
+            )
+        response.raise_for_status()
+    except requests.HTTPError as error:
+        if error.response is not None and error.response.status_code < 500:
+            raise SheetError(f"Historiska kartor has no scan {edition['document']}: {error}") from error
+        raise SheetFetchError(f"Historiska kartor did not send {edition['document']}: {error}") from error
+    except requests.RequestException as error:
+        raise SheetFetchError(f"Historiska kartor did not send {edition['document']}: {error}") from error
+    pdf = response.content
+    jpegs, at = [], 0
+    while (start := pdf.find(b"\xff\xd8\xff", at)) >= 0:
+        end = pdf.find(b"endstream", start)
+        if end < 0:
+            break
+        jpegs.append(pdf[start:end].rstrip(b"\r\n"))
+        at = end
+    if not jpegs:
+        raise SheetError(f"The PDF of {edition['document']} holds no image.")
+    local.write_bytes(max(jpegs, key=len))
+
+    import rasterio
+
+    try:
+        with rasterio.open(local) as source:
+            smallest = min(source.width, source.height)
+    except rasterio.errors.RasterioError as error:
+        raise SheetError(f"The image of {edition['document']} cannot be read: {error}") from error
+    if smallest < ARCHIVE_MIN_SIDE:
+        raise SheetError(f"Historiska kartor has no scan of {edition['document']} ({smallest} px).")
+
+
 def _fetch_copy(series: str, edition: dict[str, Any]) -> None:
-    """Fetch the edition's scan from the FTP server and store its tiled copy."""
+    """Fetch the edition's scan (from the FTP server, or Historiska kartor)
+    and store its tiled copy."""
     target = sheet_path(series, edition["id"])
     target.parent.mkdir(parents=True, exist_ok=True)
+    if edition.get("source") == "archive":
+        with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+            local = Path(temporary) / "scan.jpg"
+            _archive_scan(edition, local)
+            partial = Path(temporary) / "copy.tif"
+            _write_copy(local, partial, series, edition)
+            os.replace(partial, target)
+        return
     with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
         folder = Path(temporary)
         remote = edition["path"]
@@ -746,17 +1247,26 @@ def _write_tiles(series: str, edition: dict[str, Any]) -> int:
     return count
 
 
-def prepare_sheet(series: str, edition_id: str) -> bool:
+def prepare_sheet(series: str, edition_id: str, on_demand: bool = False) -> bool:
     """Store one edition's copy and its tiles. False when they were already
-    there. The scan is fetched only when no copy is stored: a copy kept
+    there, or when it was queued by a view (on_demand) that no view shows
+    any longer. The scan is fetched only when no copy is stored: a copy kept
     before the editions were (named by the sheet alone, the oldest edition)
-    is taken over. An edition that cannot be read is marked failed and not
-    tried again; a failed fetch is tried again at the next preload."""
+    is taken over. A scan that cannot be read is marked failed and tried
+    again after FAILED_SECONDS; a failed fetch or another error that may
+    pass is tried again after RETRY_SECONDS."""
     edition = _edition(series, edition_id)
+    cache = caches["geodata"]
     key = _queued_key(series, edition["id"])
     try:
         if is_ready(series, edition["id"]):
             return False
+        if on_demand:
+            # Gone when queued too long ago; a preload's entry (wanted None)
+            # is prepared regardless; a view's only while one still shows it.
+            queued = cache.get(key)
+            if not isinstance(queued, dict) or (queued.get("wanted") is not None and queued["wanted"] < time.time()):
+                return False
         copy = sheet_path(series, edition["id"])
         legacy = sheet_path(series, edition["sheet"])
         oldest = _index()[series]
@@ -767,16 +1277,48 @@ def prepare_sheet(series: str, edition_id: str) -> bool:
             if not copy.exists():
                 _fetch_copy(series, edition)
             _write_tiles(series, edition)
-        except SheetFetchError:
+        except SheetError as exc:
+            if isinstance(exc, SheetFetchError):
+                cache.set(_retry_key(series, edition["id"]), str(exc), timeout=RETRY_SECONDS)
+            else:
+                # The scan itself: no frame, no georeference, no map.
+                path = _failed_path(series, edition["id"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{type(exc).__name__}: {exc}", "utf-8")
             raise
         except Exception as exc:
-            path = _failed_path(series, edition["id"])
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(f"{type(exc).__name__}: {exc}", "utf-8")
+            # A full disk, too little memory, a broken read: may pass.
+            cache.set(_retry_key(series, edition["id"]), f"{type(exc).__name__}: {exc}", timeout=RETRY_SECONDS)
             raise
+        _failed_path(series, edition["id"]).unlink(missing_ok=True)
         return True
     finally:
-        caches["geodata"].delete(key)
+        cache.delete(key)
+
+
+def remove_leftovers(older_than: float = 24 * 60 * 60) -> int:
+    """Remove what a task that died mid-sheet left on the volume: a fetch's
+    temporary folder beside the copies (tmp…), a tile folder under another
+    name (tiles/.…) and an index being written (.index-…). Only what is
+    older than a day, so no running task's work. Returns how many."""
+    root = _root()
+    limit = time.time() - older_than
+    leftovers = [*root.glob(".index-*.json")]
+    for series in SERIES:
+        leftovers += [*(root / series).glob("tmp*"), *(root / series / "tiles").glob(".*")]
+    removed = 0
+    for path in leftovers:
+        try:
+            if path.stat().st_mtime > limit:
+                continue
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            removed += 1
+        except FileNotFoundError:
+            continue
+    return removed
 
 
 def _area_around(lon: float, lat: float, metres: float) -> tuple[float, float, float, float]:
@@ -787,31 +1329,31 @@ def _area_around(lon: float, lat: float, metres: float) -> tuple[float, float, f
 
 def preload_around(lon: float, lat: float) -> dict[str, int]:
     """Queue every edition of every series around a point that is neither
-    stored, failed nor already queued. Returns how many were queued per
-    series. Builds the index first when there is none; while another task
-    builds it, raises SheetIndexNotReadyError (the task tries again later)."""
+    stored, failed, waiting to be tried again nor already queued. Returns how
+    many were queued per series. Builds the index first when there is none;
+    while another task builds it, raises SheetIndexNotReadyError (the task
+    tries again later)."""
     from origo.tasks import prepare_historical_sheet
 
     cache = caches["geodata"]
     try:
         _index()
     except SheetIndexNotReadyError:
-        if not cache.add("kartblad:index-building", True, timeout=INDEX_QUEUED_SECONDS):
+        if refresh_index() is None:
             raise
-        try:
-            refresh_index()
-        finally:
-            cache.delete("kartblad:index-building")
     radius = float(_config().get("PRELOAD_RADIUS_METRES", 10_000))
     area = _area_around(lon, lat, radius)
     queued = {}
     for series in SERIES:
         count = 0
         for edition in _editions_in(series, area):
-            if is_ready(series, edition["id"]) or _failed_path(series, edition["id"]).exists():
+            edition_id = edition["id"]
+            if is_ready(series, edition_id) or _failed(series, edition_id) or cache.get(_retry_key(series, edition_id)):
                 continue
-            if cache.add(_queued_key(series, edition["id"]), True, timeout=QUEUED_SECONDS):
-                prepare_historical_sheet.enqueue(series, edition["id"])
+            # A preload is prepared regardless of what a view shows.
+            entry = {"queued": time.time(), "wanted": None}
+            if cache.add(_queued_key(series, edition_id), entry, timeout=QUEUED_SECONDS):
+                prepare_historical_sheet.enqueue(series, edition_id)
                 count += 1
         queued[series] = count
     return queued
@@ -822,11 +1364,14 @@ def preload_around(lon: float, lat: float) -> dict[str, int]:
 
 def view_status(series: str, bbox: tuple[float, float, float, float], year: int | None) -> dict[str, Any]:
     """The state of the editions the view shows for the year: stored,
-    failed or being prepared. Queues the ones not stored yet (each once, see
-    ``QUEUED_SECONDS``) when they are at most ``MAX_ON_DEMAND``; with more,
-    queues none and counts them as too_many, to be zoomed in on. Queues the
-    index when there is none (once an hour at most). years: the years of
-    every edition in the view, to choose from."""
+    failed, waiting to be tried again (retrying) or being prepared. Queues
+    the ones not stored yet when they are at most ``MAX_ON_DEMAND``, and
+    marks them wanted for ``WANTED_SECONDS``; with more, queues none and
+    counts them as too_many, to be zoomed in on. Queues the index when there
+    is none (once an hour at most). years: the years of every edition in the
+    view, to choose from; stored: when the latest of the stored editions was
+    stored, and now: the time here, so the map knows when to read its layer
+    again."""
     from origo.tasks import build_historical_sheet_index, prepare_historical_sheet
 
     if series not in SERIES:
@@ -839,29 +1384,48 @@ def view_status(series: str, bbox: tuple[float, float, float, float], year: int 
             build_historical_sheet_index.enqueue()
         raise
     shown = _chosen(editions, year)
-    counts = {"ready": 0, "failed": 0, "preparing": 0, "too_many": 0}
-    missing = []
+    counts = {"ready": 0, "failed": 0, "retrying": 0, "preparing": 0, "too_many": 0}
+    stored = 0.0
+    unstored = []
     for edition in shown:
         if is_ready(series, edition["id"]):
             counts["ready"] += 1
-        elif _failed_path(series, edition["id"]).exists():
+            stored = max(stored, _done_path(series, edition["id"]).stat().st_mtime)
+        elif _failed(series, edition["id"]):
             counts["failed"] += 1
         else:
-            missing.append(edition["id"])
+            unstored.append(edition["id"])
+    now = time.time()
+    # One read for the whole view: what waits to be tried again, what is queued.
+    keys = [_retry_key(series, edition_id) for edition_id in unstored]
+    keys += [_queued_key(series, edition_id) for edition_id in unstored]
+    found = cache.get_many(keys) if unstored else {}
+    missing = [edition_id for edition_id in unstored if _retry_key(series, edition_id) not in found]
+    counts["retrying"] = len(unstored) - len(missing)
     if len(missing) > MAX_ON_DEMAND:
         counts["too_many"] = len(missing)
     else:
-        # One read for the whole view; an add only for what is not queued.
-        queued = cache.get_many([_queued_key(series, edition_id) for edition_id in missing])
         for edition_id in missing:
             key = _queued_key(series, edition_id)
-            if key not in queued and cache.add(key, True, timeout=QUEUED_SECONDS):
-                prepare_historical_sheet.enqueue(series, edition_id)
+            queued = found.get(key)
+            if not isinstance(queued, dict) or now - queued.get("queued", 0) > QUEUED_SECONDS:
+                # Not queued, or queued so long ago that its task died: queue it.
+                if isinstance(queued, dict):
+                    cache.delete(key)
+                if cache.add(key, {"queued": now, "wanted": now + WANTED_SECONDS}, timeout=QUEUED_SECONDS):
+                    prepare_historical_sheet.enqueue(series, edition_id, on_demand=True)
+            elif queued.get("wanted") is not None and queued["wanted"] < now + WANTED_SECONDS / 2:
+                # Still shown: wanted a while longer. Written only every few
+                # minutes, not at every question.
+                left = QUEUED_SECONDS - (now - queued["queued"])
+                cache.set(key, {**queued, "wanted": now + WANTED_SECONDS}, timeout=max(int(left), 1))
         counts["preparing"] = len(missing)
     return {
         "total": len(shown),
         **counts,
         "years": sorted({e["order"][0] for e in editions if e["order"][0]}),
+        "stored": stored,
+        "now": now,
     }
 
 
@@ -903,7 +1467,7 @@ def tile(series: str, year: int | None, z: int, x: int, y: int) -> tuple[bytes, 
     stored = []
     for edition in shown:
         if not is_ready(series, edition["id"]):
-            complete = complete and _failed_path(series, edition["id"]).exists()
+            complete = complete and _failed(series, edition["id"])
             continue
         path = _tiles_dir(series, edition["id"]) / str(z) / str(x) / f"{y}.webp"
         if path.exists():

@@ -210,10 +210,14 @@ class HistoricalSheetTileView(APIView):
         return response
 
 
-class HistoricalSheetStatusView(_AreaView):
+class HistoricalSheetStatusView(APIView):
     """GET ?bbox=...&year=: the state of the sheets the view shows of a
     series. Queues the ones not stored yet, when the view is zoomed in
-    enough; around the houses they are preloaded."""
+    enough; around the houses they are preloaded. Reads only the volume and
+    the cache, at every pan: a scope of its own, not the external sources'."""
+
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "historical-status"
 
     def get(self, request, series: str):
         bbox = _parse_bbox(request)
@@ -221,7 +225,8 @@ class HistoricalSheetStatusView(_AreaView):
         try:
             body = lantmateriet_kartblad.view_status(series, bbox, year)
         except lantmateriet_kartblad.SheetIndexNotReadyError as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            # code tells the map the index is being read, not that it is broken.
+            return Response({"detail": str(exc), "code": "indexing"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         except (ExternalServiceConfigurationError, ExternalServiceError) as exc:
             return _error_response(exc)
         return Response(body)
